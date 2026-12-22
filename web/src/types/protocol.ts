@@ -1,0 +1,265 @@
+export type BitOrder = "LsbFirst" | "MsbFirst";
+export type Endian = "Little" | "Big";
+export type IntegrityDomain = "wire" | "unpacked";
+export type IntegrityCodec = "u7_be" | "u7_le" | "nibble_be" | "nibble_le";
+
+export interface FrameSpan {
+  start_from_head: number;
+  end_from_tail: number;
+}
+
+export type IntegrityAlgebra =
+  | {
+      kind: "ModSum";
+      modulus: number;
+      init: number;
+      twos_complement: boolean;
+      out_mask: number;
+    }
+  | {
+      kind: "BitXor";
+      init: number;
+      out_mask: number;
+    }
+  | {
+      kind: "PolyCrc";
+      width_bits: number;
+      in_bits_per_byte: number;
+      poly: number;
+      init: number;
+      xor_out: number;
+      reflect: boolean;
+    };
+
+export interface IntegritySpec {
+  domain: IntegrityDomain;
+  input_span: FrameSpan;
+  target_span: FrameSpan;
+  codec: IntegrityCodec;
+  alg: IntegrityAlgebra;
+}
+
+export type StreamTransform =
+  | { kind: "Identity" }
+  | { kind: "GroupSplit"; chunk_bits: number; endian: Endian }
+  | {
+      kind: "MsbBlockPack";
+      data_bytes_per_block: number;
+      bit_order: BitOrder;
+      msb_at_head: boolean;
+    }
+  | { kind: "WasmHook"; plugin_id: number };
+
+export interface BitLens {
+  bit_offset: number;
+  bit_width: number;
+  signed: boolean;
+  endian: Endian;
+}
+
+export interface EnumOpt {
+  raw: number;
+  label: string;
+}
+
+export type ScaleSpec =
+  | {
+      kind: "Linear";
+      raw_min: number;
+      raw_max: number;
+      phys_min: number;
+      phys_max: number;
+      unit: string;
+    }
+  | {
+      kind: "Log";
+      raw_min: number;
+      raw_max: number;
+      phys_min: number;
+      phys_max: number;
+      unit: string;
+    }
+  | {
+      kind: "Toggle";
+      off_raw: number;
+      on_raw: number;
+    }
+  | {
+      kind: "Enum";
+      options: readonly EnumOpt[];
+    };
+
+export interface SysExBinding {
+  write_envelope: string | null;
+  write_template_unpacked: string | null;
+  write_lens: BitLens | null;
+  snapshot_envelope: string | null;
+  snapshot_lens: BitLens | null;
+}
+
+export type ParamBinding =
+  | ({ kind: "sys_ex" } & SysExBinding)
+  | { kind: "cc7"; ch: number; cc: number }
+  | { kind: "cc14"; ch: number; msb_cc: number }
+  | { kind: "nrpn"; ch: number; addr: number; is_14bit: boolean }
+  | { kind: "pc"; ch: number };
+
+export interface ParamSpec {
+  id: string;
+  label: string;
+  group: string;
+  scale: ScaleSpec;
+  binding: ParamBinding;
+}
+
+export interface DevMeta {
+  id: string;
+  name: string;
+  identity_reply_mask: string | null;
+  min_frame_interval_ms: number;
+}
+
+export interface EnvelopeSpec {
+  prefix: string;
+  suffix: string;
+  request_frame: string | null;
+  payload_span: FrameSpan;
+  integrity: IntegritySpec | null;
+  transforms: readonly StreamTransform[];
+}
+
+export interface MidiSpec {
+  schema_version: number;
+  // ast-grep-ignore: typescript-naming-device
+  device: DevMeta;
+  envelopes: Record<string, EnvelopeSpec>;
+  parameters: readonly ParamSpec[];
+}
+
+export function getSpecDev(spec: MidiSpec): DevMeta {
+  // ast-grep-ignore: typescript-naming-device
+  return spec.device;
+}
+
+export interface RouteRule {
+  src_dev_id: string;
+  src_param_id: string;
+  dst_dev_id: string;
+  dst_param_id: string;
+  invert: boolean;
+}
+
+export interface DevSnap {
+  dev_id: string;
+  dev_name: string;
+  param_raw: Record<string, number>;
+  param_phys: Record<string, number>;
+}
+
+export interface WireFrameDto {
+  dev_id: string;
+  bytes: readonly number[];
+  hex: string;
+}
+
+export interface PcapEvtDto {
+  dir: "host_to_dev" | "dev_to_host";
+  ts_us: number;
+  cable: number;
+  bytes: readonly number[];
+  hex: string;
+}
+
+export interface ColProfileDto {
+  col: number;
+  entropy_bits: number;
+  avalanche_ratio: number;
+  role: string;
+}
+
+export interface ClusterAnalysisDto {
+  frame_len: number;
+  frame_cnt: number;
+  static_prefix: readonly number[];
+  frames: readonly (readonly number[])[];
+  profiles: readonly ColProfileDto[];
+  integrity: IntegritySpec | null;
+  is_canonical_crc: boolean;
+}
+
+export interface InferredParamDto {
+  transform: StreamTransform;
+  lens: BitLens;
+  min_val: number;
+  max_val: number;
+  score: number;
+}
+
+export interface ParamUpdateDto {
+  param_id: string;
+  raw_val: number;
+  phys_val: number;
+}
+
+export interface QuietFrameDto {
+  ts_ms: number;
+  bytes: readonly number[];
+}
+
+export type WasmResp =
+  | {
+      status: "spec_loaded";
+      spec: MidiSpec;
+      devs: readonly DevSnap[];
+      routes: readonly RouteRule[];
+    }
+  | {
+      status: "state";
+      devs: readonly DevSnap[];
+      routes: readonly RouteRule[];
+      pending_cnt: number;
+    }
+  | {
+      status: "outbound";
+      frames: readonly WireFrameDto[];
+      pending_cnt: number;
+    }
+  | {
+      status: "inbound";
+      updates: readonly ParamUpdateDto[];
+      pending_cnt: number;
+    }
+  | {
+      status: "pcap_parsed";
+      format: string;
+      evts: readonly PcapEvtDto[];
+    }
+  | {
+      status: "capture_analyzed";
+      bg_pattern_cnt: number;
+      clusters: readonly ClusterAnalysisDto[];
+    }
+  | {
+      status: "causal_result";
+      candidates: readonly InferredParamDto[];
+      snapshot_lens: BitLens | null;
+    }
+  | {
+      status: "spec_exported";
+      toml: string;
+      replay_bytes: readonly number[];
+      replay_hex: string;
+    }
+  | {
+      status: "err";
+      detail: string;
+    };
+
+export type WireDir = "HostToDev" | "DevToHost" | "RouterOut";
+
+export interface BinWsEvt {
+  dir: WireDir;
+  cable: number;
+  tsUs: number;
+  bytes: Uint8Array;
+}

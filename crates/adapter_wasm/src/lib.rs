@@ -1,0 +1,715 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::string::String as StrBuf;
+use std::vec::Vec;
+
+use adapter_core::framing::format_hex_bytes;
+use adapter_core::{
+    CoreError, Endian, FrameSpan, IntegritySpec, MidiSpec, MidiStreamParser, ParamBinding,
+    ParserCfg, PluginHost, StreamTransform, UsbDir, parse_pcap_usb_midi, raw_to_phys,
+};
+use adapter_infer::{
+    ColProfile, ColRole, InferredParam, SynthSpecArgs, TimestampedFrame, build_midpoint_replay,
+    cluster_active_frames, infer_monotonic_sweep, infer_snapshot_diff, infer_switch_toggle,
+    learn_quiet_mask, profile_cluster, solve_integrity, synthesize_midispec,
+};
+use adapter_router::{DevSnap, RouteRule, RouterEngine};
+use serde::{Deserialize, Serialize};
+
+thread_local! {
+    static WASM_IN_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static WASM_OUT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static WASM_PLUGIN_OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static WASM_ENGINE: RefCell<WasmWorkbench> = RefCell::new(WasmWorkbench::new());
+}
+
+#[cfg(target_arch = "wasm32")]
+#[allow(unsafe_code)]
+#[link(wasm_import_module = "env")]
+unsafe extern "C" {
+    fn host_plugin_xform(plugin_id: u32, is_pack: u32, ptr: *const u8, len: usize) -> i32;
+}
+
+/// Plugin host delegating `WasmHook` transforms synchronously to the JS host runner on `wasm32`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JsBridgePluginHost;
+
+impl PluginHost for JsBridgePluginHost {
+    fn pack_hook(&self, plugin_id: u16, raw: &[u8]) -> Result<Vec<u8>, CoreError> {
+        invoke_js_plugin(plugin_id, 1, raw)
+    }
+
+    fn unpack_hook(&self, plugin_id: u16, src: &[u8]) -> Result<Vec<u8>, CoreError> {
+        invoke_js_plugin(plugin_id, 0, src)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn invoke_js_plugin(plugin_id: u16, is_pack: u32, data: &[u8]) -> Result<Vec<u8>, CoreError> {
+    // SAFETY: `data.as_ptr()` and `data.len()` refer to a valid immutable slice for the duration
+    // of the synchronous JS host import call, which reads input bytes and writes output bytes into
+    // `WASM_PLUGIN_OUT` via `wasm_prepare_plugin_out` without retaining the input pointer.
+    #[allow(unsafe_code)]
+    let ok = unsafe { host_plugin_xform(u32::from(plugin_id), is_pack, data.as_ptr(), data.len()) };
+    if ok != 1 {
+        return Err(CoreError::PluginUnavailable { plugin_id });
+    }
+    Ok(WASM_PLUGIN_OUT.with(|cell| cell.borrow().clone()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn invoke_js_plugin(plugin_id: u16, _is_pack: u32, _data: &[u8]) -> Result<Vec<u8>, CoreError> {
+    Err(CoreError::PluginUnavailable { plugin_id })
+}
+
+/// JSON-RPC request envelope handled by `adapter_wasm`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WasmReq {
+    LoadSpec {
+        toml: StrBuf,
+    },
+    SetParam {
+        dev_id: StrBuf,
+        param_id: StrBuf,
+        raw_val: i64,
+    },
+    AddRoute {
+        src_dev_id: StrBuf,
+        src_param_id: StrBuf,
+        dst_dev_id: StrBuf,
+        dst_param_id: StrBuf,
+        invert: bool,
+    },
+    FeedInbound {
+        dev_id: StrBuf,
+        bytes: Vec<u8>,
+    },
+    PollOutbound {
+        now_ms: u64,
+    },
+    ParsePcap {
+        bytes: Vec<u8>,
+    },
+    AnalyzeCapture {
+        quiet_frames: Vec<QuietFrameDto>,
+        active_frames: Vec<Vec<u8>>,
+    },
+    InferCausal {
+        mode: StrBuf,
+        payloads: Vec<Vec<u8>>,
+        toggle_states: Option<Vec<bool>>,
+        base_dump: Option<Vec<u8>>,
+        tweaked_dump: Option<Vec<u8>>,
+        transforms: Option<Vec<StreamTransform>>,
+        endian: Option<Endian>,
+    },
+    ExportSpec {
+        dev_id: StrBuf,
+        dev_name: StrBuf,
+        sample_frame: Vec<u8>,
+        payload_span: FrameSpan,
+        integrity: IntegritySpec,
+        param_id: StrBuf,
+        inferred: InferredParamDto,
+        min_val: i64,
+        max_val: i64,
+    },
+    GetState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuietFrameDto {
+    pub ts_ms: u64,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InferredParamDto {
+    pub transform: StreamTransform,
+    pub lens: adapter_core::BitLens,
+    pub min_val: i64,
+    pub max_val: i64,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WireFrameDto {
+    pub dev_id: StrBuf,
+    pub bytes: Vec<u8>,
+    pub hex: StrBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PcapEvtDto {
+    pub dir: StrBuf,
+    pub ts_us: u64,
+    pub cable: u8,
+    pub bytes: Vec<u8>,
+    pub hex: StrBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ColProfileDto {
+    pub col: usize,
+    pub entropy_bits: f64,
+    pub avalanche_ratio: f64,
+    pub role: StrBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClusterAnalysisDto {
+    pub frame_len: usize,
+    pub frame_cnt: usize,
+    pub static_prefix: Vec<u8>,
+    pub frames: Vec<Vec<u8>>,
+    pub profiles: Vec<ColProfileDto>,
+    pub integrity: Option<IntegritySpec>,
+    pub is_canonical_crc: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ParamUpdateDto {
+    pub param_id: StrBuf,
+    pub raw_val: i64,
+    pub phys_val: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum WasmResp {
+    SpecLoaded {
+        spec: MidiSpec,
+        devs: Vec<DevSnap>,
+        routes: Vec<RouteRule>,
+    },
+    State {
+        devs: Vec<DevSnap>,
+        routes: Vec<RouteRule>,
+        pending_cnt: usize,
+    },
+    Outbound {
+        frames: Vec<WireFrameDto>,
+        pending_cnt: usize,
+    },
+    Inbound {
+        updates: Vec<ParamUpdateDto>,
+        pending_cnt: usize,
+    },
+    PcapParsed {
+        format: StrBuf,
+        evts: Vec<PcapEvtDto>,
+    },
+    CaptureAnalyzed {
+        bg_pattern_cnt: usize,
+        clusters: Vec<ClusterAnalysisDto>,
+    },
+    CausalResult {
+        candidates: Vec<InferredParamDto>,
+        snapshot_lens: Option<adapter_core::BitLens>,
+    },
+    SpecExported {
+        toml: StrBuf,
+        replay_bytes: Vec<u8>,
+        replay_hex: StrBuf,
+    },
+    Err {
+        detail: StrBuf,
+    },
+}
+
+/// Self-contained browser/native WASM workbench wrapping core, infer, and router crates.
+pub struct WasmWorkbench {
+    router: RouterEngine,
+    parsers: BTreeMap<StrBuf, MidiStreamParser>,
+}
+
+impl WasmWorkbench {
+    /// Creates an empty workbench instance.
+    pub fn new() -> Self {
+        Self {
+            router: RouterEngine::new(),
+            parsers: BTreeMap::new(),
+        }
+    }
+
+    /// Executes a single JSON request string and returns a JSON response string.
+    pub fn exec_json_str(&mut self, req_json: &str) -> StrBuf {
+        let req: WasmReq = match serde_json::from_str(req_json) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return serialize_resp(&WasmResp::Err {
+                    detail: format!("{err}"),
+                });
+            }
+        };
+        let resp = self.dispatch(req);
+        serialize_resp(&resp)
+    }
+
+    fn dispatch(&mut self, req: WasmReq) -> WasmResp {
+        let host = JsBridgePluginHost;
+        match req {
+            WasmReq::LoadSpec { toml } => self.handle_load_spec(&toml),
+            WasmReq::SetParam {
+                dev_id,
+                param_id,
+                raw_val,
+            } => match self
+                .router
+                .set_param_raw(&dev_id, &param_id, raw_val, &host)
+            {
+                Ok(()) => self.state_resp(),
+                Err(err) => WasmResp::Err {
+                    detail: format!("{err}"),
+                },
+            },
+            WasmReq::AddRoute {
+                src_dev_id,
+                src_param_id,
+                dst_dev_id,
+                dst_param_id,
+                invert,
+            } => self.handle_add_route(RouteRule {
+                src_dev_id,
+                src_param_id,
+                dst_dev_id,
+                dst_param_id,
+                invert,
+            }),
+            WasmReq::FeedInbound { dev_id, bytes } => self.handle_feed_inbound(&dev_id, &bytes),
+            WasmReq::PollOutbound { now_ms } => {
+                let frames = self
+                    .router
+                    .poll_outbound(now_ms)
+                    .into_iter()
+                    .map(|(dev_id, bytes)| WireFrameDto {
+                        hex: format_hex_bytes(&bytes),
+                        dev_id,
+                        bytes,
+                    })
+                    .collect();
+                WasmResp::Outbound {
+                    frames,
+                    pending_cnt: self.router.pending_cnt(),
+                }
+            }
+            WasmReq::ParsePcap { bytes } => handle_parse_pcap(&bytes),
+            WasmReq::AnalyzeCapture {
+                quiet_frames,
+                active_frames,
+            } => handle_analyze_capture(&quiet_frames, &active_frames),
+            WasmReq::InferCausal {
+                mode,
+                payloads,
+                toggle_states,
+                base_dump,
+                tweaked_dump,
+                transforms,
+                endian,
+            } => handle_infer_causal(
+                &mode,
+                &payloads,
+                toggle_states.as_deref(),
+                base_dump.as_deref(),
+                tweaked_dump.as_deref(),
+                transforms.as_deref(),
+                endian.unwrap_or(Endian::Little),
+            ),
+            WasmReq::ExportSpec {
+                dev_id,
+                dev_name,
+                sample_frame,
+                payload_span,
+                integrity,
+                param_id,
+                inferred,
+                min_val,
+                max_val,
+            } => handle_export_spec(ExportSpecArgs {
+                dev_id: &dev_id,
+                dev_name: &dev_name,
+                sample_frame: &sample_frame,
+                payload_span,
+                integrity,
+                param_id: &param_id,
+                inferred: &inferred,
+                min_val,
+                max_val,
+            }),
+            WasmReq::GetState => self.state_resp(),
+        }
+    }
+
+    fn handle_load_spec(&mut self, toml: &str) -> WasmResp {
+        let spec = match MidiSpec::from_toml(toml) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return WasmResp::Err {
+                    detail: format!("{err}"),
+                };
+            }
+        };
+        let dev_id = spec.dev.id.clone();
+        let cc14_msb_mask = spec
+            .parameters
+            .iter()
+            .fold(0u32, |mask, param| match param.binding {
+                ParamBinding::Cc14 { msb_cc, .. } if msb_cc < 32 => mask | (1u32 << msb_cc),
+                _ => mask,
+            });
+        let nrpn_14bit = spec
+            .parameters
+            .iter()
+            .any(|param| matches!(param.binding, ParamBinding::Nrpn { is_14bit: true, .. }));
+        self.parsers.insert(
+            dev_id,
+            MidiStreamParser::new(ParserCfg {
+                cc14_msb_mask,
+                enable_nrpn: true,
+                nrpn_14bit,
+                chunk_rules: Vec::new(),
+            }),
+        );
+        self.router.register_dev(spec.clone());
+        WasmResp::SpecLoaded {
+            spec,
+            devs: self.router.snapshots(),
+            routes: self.router.routes().to_vec(),
+        }
+    }
+
+    fn handle_add_route(&mut self, rule: RouteRule) -> WasmResp {
+        match self.router.add_route(rule) {
+            Ok(()) => self.state_resp(),
+            Err(err) => WasmResp::Err {
+                detail: format!("{err}"),
+            },
+        }
+    }
+
+    fn handle_feed_inbound(&mut self, dev_id: &str, bytes: &[u8]) -> WasmResp {
+        let host = JsBridgePluginHost;
+        let parser = self.parsers.entry(StrBuf::from(dev_id)).or_insert_with(|| {
+            MidiStreamParser::new(ParserCfg {
+                cc14_msb_mask: 0,
+                enable_nrpn: true,
+                nrpn_14bit: true,
+                chunk_rules: Vec::new(),
+            })
+        });
+        let frames = parser.feed(bytes);
+        let mut updates = Vec::new();
+        for frame in &frames {
+            let decoded = match self.router.on_inbound_frame(dev_id, frame, &host) {
+                Ok(list) => list,
+                Err(err) => {
+                    return WasmResp::Err {
+                        detail: format!("{err}"),
+                    };
+                }
+            };
+            for (param_id, raw_val) in decoded {
+                let phys_val = self
+                    .router
+                    .dev_spec(dev_id)
+                    .and_then(|spec| spec.find_param(&param_id).ok())
+                    .and_then(|param| raw_to_phys(&param.scale, raw_val).ok())
+                    .unwrap_or(raw_val as f64);
+                updates.push(ParamUpdateDto {
+                    param_id,
+                    raw_val,
+                    phys_val,
+                });
+            }
+        }
+        WasmResp::Inbound {
+            updates,
+            pending_cnt: self.router.pending_cnt(),
+        }
+    }
+
+    fn state_resp(&self) -> WasmResp {
+        WasmResp::State {
+            devs: self.router.snapshots(),
+            routes: self.router.routes().to_vec(),
+            pending_cnt: self.router.pending_cnt(),
+        }
+    }
+}
+
+impl Default for WasmWorkbench {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn handle_parse_pcap(bytes: &[u8]) -> WasmResp {
+    let (fmt, evts) = match parse_pcap_usb_midi(bytes) {
+        Ok(res) => res,
+        Err(err) => {
+            return WasmResp::Err {
+                detail: format!("{err}"),
+            };
+        }
+    };
+    let fmt_name = match fmt {
+        adapter_core::PcapFormat::ClassicPcap => "pcap",
+        adapter_core::PcapFormat::PcapNg => "pcapng",
+    };
+    let mapped = evts
+        .into_iter()
+        .map(|evt| PcapEvtDto {
+            dir: match evt.dir {
+                UsbDir::HostToDev => StrBuf::from("host_to_dev"),
+                UsbDir::DevToHost => StrBuf::from("dev_to_host"),
+            },
+            ts_us: evt.ts_us,
+            cable: evt.cable,
+            hex: format_hex_bytes(&evt.bytes),
+            bytes: evt.bytes,
+        })
+        .collect();
+    WasmResp::PcapParsed {
+        format: StrBuf::from(fmt_name),
+        evts: mapped,
+    }
+}
+
+fn handle_analyze_capture(quiet_frames: &[QuietFrameDto], active_frames: &[Vec<u8>]) -> WasmResp {
+    let quiet: Vec<TimestampedFrame> = quiet_frames
+        .iter()
+        .map(|item| TimestampedFrame {
+            ts_ms: item.ts_ms,
+            bytes: item.bytes.clone(),
+        })
+        .collect();
+    let mask = learn_quiet_mask(&quiet, 2);
+    let clusters = cluster_active_frames(active_frames, &mask);
+    let dtos = clusters
+        .into_iter()
+        .map(|cluster| {
+            let profiles = profile_cluster(&cluster.frames)
+                .into_iter()
+                .map(map_col_profile)
+                .collect();
+            let (integrity, is_canonical_crc) = match solve_integrity(&cluster.frames) {
+                Ok(solved) => (Some(solved.spec), solved.is_canonical_crc),
+                Err(_) => (None, false),
+            };
+            ClusterAnalysisDto {
+                frame_len: cluster.frame_len,
+                frame_cnt: cluster.frames.len(),
+                static_prefix: cluster.static_prefix,
+                frames: cluster.frames,
+                profiles,
+                integrity,
+                is_canonical_crc,
+            }
+        })
+        .collect();
+    WasmResp::CaptureAnalyzed {
+        bg_pattern_cnt: mask.patterns.len(),
+        clusters: dtos,
+    }
+}
+
+fn handle_infer_causal(
+    mode: &str,
+    payloads: &[Vec<u8>],
+    toggle_states: Option<&[bool]>,
+    base_dump: Option<&[u8]>,
+    tweaked_dump: Option<&[u8]>,
+    transforms: Option<&[StreamTransform]>,
+    endian: Endian,
+) -> WasmResp {
+    match mode {
+        "sweep" => match infer_monotonic_sweep(payloads) {
+            Ok(list) => WasmResp::CausalResult {
+                candidates: list.into_iter().map(map_inferred).collect(),
+                snapshot_lens: None,
+            },
+            Err(err) => WasmResp::Err {
+                detail: format!("{err}"),
+            },
+        },
+        "toggle" => {
+            let Some(states) = toggle_states else {
+                return WasmResp::Err {
+                    detail: StrBuf::from("missing toggle_states"),
+                };
+            };
+            match infer_switch_toggle(payloads, states) {
+                Ok(list) => WasmResp::CausalResult {
+                    candidates: list.into_iter().map(map_inferred).collect(),
+                    snapshot_lens: None,
+                },
+                Err(err) => WasmResp::Err {
+                    detail: format!("{err}"),
+                },
+            }
+        }
+        "snapshot" => {
+            let (Some(base), Some(tweaked)) = (base_dump, tweaked_dump) else {
+                return WasmResp::Err {
+                    detail: StrBuf::from("missing base_dump or tweaked_dump"),
+                };
+            };
+            let txs = transforms.unwrap_or(&[]);
+            match infer_snapshot_diff(base, tweaked, txs, endian) {
+                Ok(lens) => WasmResp::CausalResult {
+                    candidates: Vec::new(),
+                    snapshot_lens: Some(lens),
+                },
+                Err(err) => WasmResp::Err {
+                    detail: format!("{err}"),
+                },
+            }
+        }
+        other => WasmResp::Err {
+            detail: format!("unknown causal mode: {other}"),
+        },
+    }
+}
+
+struct ExportSpecArgs<'a> {
+    dev_id: &'a str,
+    dev_name: &'a str,
+    sample_frame: &'a [u8],
+    payload_span: FrameSpan,
+    integrity: IntegritySpec,
+    param_id: &'a str,
+    inferred: &'a InferredParamDto,
+    min_val: i64,
+    max_val: i64,
+}
+
+fn handle_export_spec(args: ExportSpecArgs<'_>) -> WasmResp {
+    let inf = InferredParam {
+        transform: args.inferred.transform,
+        lens: args.inferred.lens,
+        min_val: args.inferred.min_val,
+        max_val: args.inferred.max_val,
+        score: args.inferred.score,
+    };
+    let spec = match synthesize_midispec(SynthSpecArgs {
+        dev_id: args.dev_id,
+        dev_name: args.dev_name,
+        sample_frame: args.sample_frame,
+        payload_span: args.payload_span,
+        integrity: args.integrity,
+        param_id: args.param_id,
+        inferred: &inf,
+    }) {
+        Ok(res) => res,
+        Err(err) => {
+            return WasmResp::Err {
+                detail: format!("{err}"),
+            };
+        }
+    };
+    let toml = match spec.to_toml() {
+        Ok(text) => text,
+        Err(err) => {
+            return WasmResp::Err {
+                detail: format!("{err}"),
+            };
+        }
+    };
+    let replay_bytes = match build_midpoint_replay(&spec, args.param_id, args.min_val, args.max_val)
+    {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return WasmResp::Err {
+                detail: format!("{err}"),
+            };
+        }
+    };
+    WasmResp::SpecExported {
+        toml,
+        replay_hex: format_hex_bytes(&replay_bytes),
+        replay_bytes,
+    }
+}
+
+fn map_col_profile(prof: ColProfile) -> ColProfileDto {
+    let role = match prof.role {
+        ColRole::StaticHdr => "static_hdr",
+        ColRole::SeqCtr => "seq_ctr",
+        ColRole::Payload => "payload",
+        ColRole::IntegrityCand => "integrity_cand",
+        ColRole::Eox => "eox",
+    };
+    ColProfileDto {
+        col: prof.col,
+        entropy_bits: prof.entropy_bits,
+        avalanche_ratio: prof.avalanche_ratio,
+        role: StrBuf::from(role),
+    }
+}
+
+fn map_inferred(item: InferredParam) -> InferredParamDto {
+    InferredParamDto {
+        transform: item.transform,
+        lens: item.lens,
+        min_val: item.min_val,
+        max_val: item.max_val,
+        score: item.score,
+    }
+}
+
+fn serialize_resp(resp: &WasmResp) -> StrBuf {
+    // ast-grep-ignore: rust-naming-string
+    serde_json::to_string(resp)
+        .unwrap_or_else(|err| format!("{{\"status\":\"err\",\"detail\":\"{err}\"}}"))
+}
+
+// SAFETY: Unique C-ABI export symbol for WASM host input staging; operates on a thread-local Vec.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_prepare_in(len: usize) -> *mut u8 {
+    WASM_IN_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        buf.resize(len, 0);
+        buf.as_mut_ptr()
+    })
+}
+
+// SAFETY: Unique C-ABI export symbol executing staged UTF-8 JSON inside thread-local workbench.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_exec_json() -> usize {
+    let out_bytes = WASM_IN_BUF.with(|in_cell| {
+        let in_buf = in_cell.borrow();
+        let req_str = core::str::from_utf8(&in_buf).unwrap_or("");
+        WASM_ENGINE.with(|eng_cell| {
+            let mut eng = eng_cell.borrow_mut();
+            eng.exec_json_str(req_str).into_bytes()
+        })
+    });
+    WASM_OUT_BUF.with(|out_cell| {
+        let mut out_buf = out_cell.borrow_mut();
+        *out_buf = out_bytes;
+        out_buf.len()
+    })
+}
+
+// SAFETY: Unique C-ABI export symbol exposing the thread-local response buffer pointer.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_out_ptr() -> *const u8 {
+    WASM_OUT_BUF.with(|cell| cell.borrow().as_ptr())
+}
+
+// SAFETY: Unique C-ABI export symbol allowing JS host plugin runner to stage output bytes.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn wasm_prepare_plugin_out(len: usize) -> *mut u8 {
+    WASM_PLUGIN_OUT.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        buf.resize(len, 0);
+        buf.as_mut_ptr()
+    })
+}

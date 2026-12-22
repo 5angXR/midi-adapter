@@ -1,0 +1,18 @@
+[package]
+name = "adapter_wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
+adapter_core = { path = "../adapter_core" }
+adapter_infer = { path = "../adapter_infer" }
+adapter_router = { path = "../adapter_router" }
+serde = { workspace = true }
+serde_json = { workspace = true }

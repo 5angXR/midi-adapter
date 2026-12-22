@@ -1,0 +1,107 @@
+name: Coding Standard & Code Quality CI
+
+on:
+  push:
+    branches: [ "main", "master", "develop" ]
+  pull_request:
+    branches: [ "main", "master" ]
+
+jobs:
+  check-standard:
+    name: Verify Coding Standard Configuration
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Project
+        uses: actions/checkout@v4
+
+      - name: Checkout Coding Standard Repo
+        uses: actions/checkout@v4
+        with:
+          repository: '5angXR/coding-standard'
+          path: '.coding-standard-repo'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify Standard Configuration Integrity
+        run: |
+          python3 .coding-standard-repo/scripts/check.py --target .
+
+      - name: Run ast-grep AST Rule Scan
+        uses: ast-grep/action@v1
+
+      - name: Verify Chinese Punctuation (punct-converter)
+        run: |
+          cargo install punct-converter --locked
+          punct-converter -r .
+          git diff --exit-code || (echo "Found unconverted Chinese punctuation. Please run 'punct-converter -r .' locally." && exit 1)
+
+  rust:
+    name: Rust Workspace & WASM Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Project
+        uses: actions/checkout@v4
+
+      - name: Install ALSA dev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Workspace tests (incl. 10k proptest & blind benchmark)
+        run: cargo test --workspace
+
+      - name: Build release WASM binary
+        run: cargo build --target wasm32-unknown-unknown --release -p adapter_wasm
+
+  web:
+    name: Web Frontend (Biome, TSC, Vitest, Vite)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Project
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Build adapter_wasm.wasm
+        run: |
+          cargo build --target wasm32-unknown-unknown --release -p adapter_wasm
+          mkdir -p web/public
+          cp target/wasm32-unknown-unknown/release/adapter_wasm.wasm web/public/adapter_wasm.wasm
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install web dependencies
+        run: npm --prefix web ci
+
+      - name: Biome CI check
+        run: npm --prefix web exec biome -- ci --config-path ../biome.json src
+
+      - name: TypeScript strict type check
+        run: npm --prefix web exec tsc -- -p tsconfig.json --noEmit
+
+      - name: Run Vitest suite
+        run: npm --prefix web test
+
+      - name: Production Vite build
+        run: npm --prefix web run build

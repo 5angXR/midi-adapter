@@ -1,0 +1,392 @@
+use alloc::collections::BTreeMap;
+use alloc::string::String as StrBuf;
+use alloc::vec::Vec;
+
+use crate::error::CoreError;
+
+const LINKTYPE_USB_LINUX_MMAPPED: u32 = 220;
+const LINKTYPE_USBPCAP: u32 = 249;
+
+const PCAP_MAGIC_USEC_LE: u32 = 0xA1B2_C3D4;
+const PCAP_MAGIC_USEC_BE: u32 = 0xD4C3_B2A1;
+const PCAP_MAGIC_NSEC_LE: u32 = 0xA1B2_3C4D;
+const PCAP_MAGIC_NSEC_BE: u32 = 0x4D3C_B2A1;
+
+const PCAPNG_SHB: u32 = 0x0A0D_0D0A;
+const PCAPNG_IDB: u32 = 0x0000_0001;
+const PCAPNG_SPB: u32 = 0x0000_0003;
+const PCAPNG_EPB: u32 = 0x0000_0006;
+
+/// Direction of a captured USB-MIDI packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UsbDir {
+    HostToDev,
+    DevToHost,
+}
+
+/// Supported capture container formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcapFormat {
+    ClassicPcap,
+    PcapNg,
+}
+
+/// Reassembled MIDI message recovered from USB-MIDI 4-byte event packets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedMidiEvt {
+    pub dir: UsbDir,
+    pub ts_us: u64,
+    pub cable: u8,
+    pub bytes: Vec<u8>,
+}
+
+/// Stateful USB-MIDI 4-byte Event Packet reassembler (`#![no_std]`).
+#[derive(Debug, Clone, Default)]
+pub struct UsbMidiReassembler {
+    sysex_bufs: BTreeMap<(UsbDir, u8), Vec<u8>>,
+}
+
+impl UsbMidiReassembler {
+    /// Creates an empty reassembler.
+    pub fn new() -> Self {
+        Self {
+            sysex_bufs: BTreeMap::new(),
+        }
+    }
+
+    /// Consumes a raw USB transfer payload of 4-byte USB-MIDI Event Packets.
+    pub fn push_usb_payload(
+        &mut self,
+        dir: UsbDir,
+        ts_us: u64,
+        payload: &[u8],
+        out: &mut Vec<CapturedMidiEvt>,
+    ) {
+        for pkt in payload.as_chunks::<4>().0 {
+            let cable = (pkt[0] >> 4) & 0x0F;
+            let cin = pkt[0] & 0x0F;
+            match cin {
+                0x04 => {
+                    let buf = self.sysex_bufs.entry((dir, cable)).or_default();
+                    buf.extend_from_slice(&pkt[1..4]);
+                }
+                0x05 => {
+                    if pkt[1] == 0xF7 {
+                        self.finish_sysex(dir, cable, ts_us, &[pkt[1]], out);
+                    } else {
+                        out.push(CapturedMidiEvt {
+                            dir,
+                            ts_us,
+                            cable,
+                            bytes: pkt[1..2].to_vec(),
+                        });
+                    }
+                }
+                0x06 => self.finish_sysex(dir, cable, ts_us, &pkt[1..3], out),
+                0x07 => self.finish_sysex(dir, cable, ts_us, &pkt[1..4], out),
+                0x02 | 0x0C | 0x0D => out.push(CapturedMidiEvt {
+                    dir,
+                    ts_us,
+                    cable,
+                    bytes: pkt[1..3].to_vec(),
+                }),
+                0x03 | 0x08 | 0x09 | 0x0A | 0x0B | 0x0E => out.push(CapturedMidiEvt {
+                    dir,
+                    ts_us,
+                    cable,
+                    bytes: pkt[1..4].to_vec(),
+                }),
+                0x0F => out.push(CapturedMidiEvt {
+                    dir,
+                    ts_us,
+                    cable,
+                    bytes: pkt[1..2].to_vec(),
+                }),
+                _ => {}
+            }
+        }
+    }
+
+    fn finish_sysex(
+        &mut self,
+        dir: UsbDir,
+        cable: u8,
+        ts_us: u64,
+        tail: &[u8],
+        out: &mut Vec<CapturedMidiEvt>,
+    ) {
+        let mut msg = self.sysex_bufs.remove(&(dir, cable)).unwrap_or_default();
+        msg.extend_from_slice(tail);
+        if msg.first() == Some(&0xF0) && msg.last() == Some(&0xF7) {
+            out.push(CapturedMidiEvt {
+                dir,
+                ts_us,
+                cable,
+                bytes: msg,
+            });
+        }
+    }
+}
+
+/// Parses a `pcap` or `pcapng` capture containing `USBPCAP` or `USB_LINUX_MMAPPED` URB records.
+pub fn parse_pcap_usb_midi(data: &[u8]) -> Result<(PcapFormat, Vec<CapturedMidiEvt>), CoreError> {
+    if data.len() < 4 {
+        return Err(CoreError::PcapParseErr(StrBuf::from("capture too short")));
+    }
+    let magic = read_u32_le(data, 0)?;
+    if magic == PCAPNG_SHB {
+        let evts = parse_pcapng(data)?;
+        return Ok((PcapFormat::PcapNg, evts));
+    }
+    let evts = parse_classic_pcap(data)?;
+    Ok((PcapFormat::ClassicPcap, evts))
+}
+
+fn parse_classic_pcap(data: &[u8]) -> Result<Vec<CapturedMidiEvt>, CoreError> {
+    if data.len() < 24 {
+        return Err(CoreError::PcapParseErr(StrBuf::from(
+            "pcap global header truncated",
+        )));
+    }
+    let magic = read_u32_le(data, 0)?;
+    let (is_le, is_nsec) = match magic {
+        PCAP_MAGIC_USEC_LE => (true, false),
+        PCAP_MAGIC_USEC_BE => (false, false),
+        PCAP_MAGIC_NSEC_LE => (true, true),
+        PCAP_MAGIC_NSEC_BE => (false, true),
+        _ => {
+            return Err(CoreError::PcapParseErr(StrBuf::from(
+                "unrecognized pcap magic",
+            )));
+        }
+    };
+    let linktype = read_u32(data, 20, is_le)?;
+    let mut off: usize = 24;
+    let mut reasm = UsbMidiReassembler::new();
+    let mut out = Vec::new();
+    while off < data.len() {
+        if off + 16 > data.len() {
+            return Err(CoreError::PcapParseErr(StrBuf::from(
+                "pcap record header truncated",
+            )));
+        }
+        let ts_sec = u64::from(read_u32(data, off, is_le)?);
+        let ts_frac = u64::from(read_u32(data, off + 4, is_le)?);
+        let incl_len = usize::try_from(read_u32(data, off + 8, is_le)?)
+            .map_err(|_| CoreError::PcapParseErr(StrBuf::from("record overflow")))?;
+        off += 16;
+        let end = off
+            .checked_add(incl_len)
+            .ok_or_else(|| CoreError::PcapParseErr(StrBuf::from("record overflow")))?;
+        if end > data.len() {
+            return Err(CoreError::PcapParseErr(StrBuf::from(
+                "pcap record payload truncated",
+            )));
+        }
+        let ts_us = if is_nsec {
+            ts_sec.saturating_mul(1_000_000) + ts_frac / 1_000
+        } else {
+            ts_sec.saturating_mul(1_000_000) + ts_frac
+        };
+        if let Some((dir, payload)) = extract_urb_payload(linktype, &data[off..end]) {
+            reasm.push_usb_payload(dir, ts_us, payload, &mut out);
+        }
+        off = end;
+    }
+    Ok(out)
+}
+
+fn parse_pcapng(data: &[u8]) -> Result<Vec<CapturedMidiEvt>, CoreError> {
+    let mut off: usize = 0;
+    let mut is_le = true;
+    let mut linktypes: Vec<u32> = Vec::new();
+    let mut reasm = UsbMidiReassembler::new();
+    let mut out = Vec::new();
+
+    while off < data.len() {
+        if off + 12 > data.len() {
+            return Err(CoreError::PcapParseErr(StrBuf::from(
+                "pcapng block header truncated",
+            )));
+        }
+        let block_type = read_u32(data, off, is_le)?;
+        if block_type == PCAPNG_SHB {
+            let bom = read_u32_le(data, off + 8)?;
+            is_le = bom == 0x1A2B_3C4D;
+            if !is_le && bom != 0x4D3C_2B1A {
+                return Err(CoreError::PcapParseErr(StrBuf::from(
+                    "invalid pcapng byte-order magic",
+                )));
+            }
+            linktypes.clear();
+        }
+        let block_len = usize::try_from(read_u32(data, off + 4, is_le)?)
+            .map_err(|_| CoreError::PcapParseErr(StrBuf::from("block overflow")))?;
+        if block_len < 12 || off + block_len > data.len() {
+            return Err(CoreError::PcapParseErr(StrBuf::from(
+                "invalid pcapng block size",
+            )));
+        }
+        let body = &data[off + 8..off + block_len - 4];
+        handle_pcapng_block(
+            block_type,
+            is_le,
+            body,
+            &mut linktypes,
+            &mut reasm,
+            &mut out,
+        )?;
+        off += block_len;
+    }
+    Ok(out)
+}
+
+fn handle_pcapng_block(
+    block_type: u32,
+    is_le: bool,
+    body: &[u8],
+    linktypes: &mut Vec<u32>,
+    reasm: &mut UsbMidiReassembler,
+    out: &mut Vec<CapturedMidiEvt>,
+) -> Result<(), CoreError> {
+    match block_type {
+        PCAPNG_IDB => {
+            if body.len() < 8 {
+                return Err(CoreError::PcapParseErr(StrBuf::from(
+                    "pcapng IDB body truncated",
+                )));
+            }
+            let lt = u32::from(read_u16(body, 0, is_le)?);
+            linktypes.push(lt);
+        }
+        PCAPNG_EPB => {
+            if body.len() < 20 {
+                return Err(CoreError::PcapParseErr(StrBuf::from(
+                    "pcapng EPB body truncated",
+                )));
+            }
+            let iface_id = usize::try_from(read_u32(body, 0, is_le)?)
+                .map_err(|_| CoreError::PcapParseErr(StrBuf::from("interface id overflow")))?;
+            let ts_hi = u64::from(read_u32(body, 4, is_le)?);
+            let ts_lo = u64::from(read_u32(body, 8, is_le)?);
+            let ts_us = (ts_hi << 32) | ts_lo;
+            let cap_len = usize::try_from(read_u32(body, 12, is_le)?)
+                .map_err(|_| CoreError::PcapParseErr(StrBuf::from("EPB cap overflow")))?;
+            if 20 + cap_len > body.len() {
+                return Err(CoreError::PcapParseErr(StrBuf::from(
+                    "pcapng EPB packet truncated",
+                )));
+            }
+            if let Some(&linktype) = linktypes.get(iface_id)
+                && let Some((dir, payload)) = extract_urb_payload(linktype, &body[20..20 + cap_len])
+            {
+                reasm.push_usb_payload(dir, ts_us, payload, out);
+            }
+        }
+        PCAPNG_SPB => {
+            if body.len() < 4 {
+                return Err(CoreError::PcapParseErr(StrBuf::from(
+                    "pcapng SPB body truncated",
+                )));
+            }
+            let pkt_len = usize::try_from(read_u32(body, 0, is_le)?)
+                .map_err(|_| CoreError::PcapParseErr(StrBuf::from("SPB overflow")))?;
+            let avail = pkt_len.min(body.len() - 4);
+            if let Some(&linktype) = linktypes.first()
+                && let Some((dir, payload)) = extract_urb_payload(linktype, &body[4..4 + avail])
+            {
+                reasm.push_usb_payload(dir, 0, payload, out);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn extract_urb_payload(linktype: u32, pkt: &[u8]) -> Option<(UsbDir, &[u8])> {
+    match linktype {
+        LINKTYPE_USBPCAP => extract_usbpcap(pkt),
+        LINKTYPE_USB_LINUX_MMAPPED => extract_usbmon_mmap(pkt),
+        _ => None,
+    }
+}
+
+fn extract_usbpcap(pkt: &[u8]) -> Option<(UsbDir, &[u8])> {
+    if pkt.len() < 27 {
+        return None;
+    }
+    let hdr_len = usize::from(u16::from_le_bytes([pkt[0], pkt[1]]));
+    if hdr_len < 27 || hdr_len >= pkt.len() {
+        return None;
+    }
+    let transfer = pkt[22];
+    if transfer != 1 && transfer != 3 {
+        return None;
+    }
+    let endpoint = pkt[21];
+    let dir = if (endpoint & 0x80) != 0 {
+        UsbDir::DevToHost
+    } else {
+        UsbDir::HostToDev
+    };
+    let data_len =
+        usize::try_from(u32::from_le_bytes([pkt[23], pkt[24], pkt[25], pkt[26]])).ok()?;
+    let end = hdr_len.checked_add(data_len)?.min(pkt.len());
+    if end <= hdr_len {
+        return None;
+    }
+    Some((dir, &pkt[hdr_len..end]))
+}
+
+fn extract_usbmon_mmap(pkt: &[u8]) -> Option<(UsbDir, &[u8])> {
+    if pkt.len() <= 64 {
+        return None;
+    }
+    let evt_type = pkt[8];
+    let xfer_type = pkt[9];
+    let epnum = pkt[10];
+    if xfer_type != 1 && xfer_type != 3 {
+        return None;
+    }
+    let is_in = (epnum & 0x80) != 0;
+    // Keep only payload-carrying URB events: OUT submit ('S') and IN complete ('C').
+    let dir = match (is_in, evt_type) {
+        (false, b'S') => UsbDir::HostToDev,
+        (true, b'C') => UsbDir::DevToHost,
+        _ => return None,
+    };
+    let len_cap = usize::try_from(u32::from_le_bytes([pkt[36], pkt[37], pkt[38], pkt[39]])).ok()?;
+    let end = 64usize.checked_add(len_cap)?.min(pkt.len());
+    if end <= 64 {
+        return None;
+    }
+    Some((dir, &pkt[64..end]))
+}
+
+fn read_u16(data: &[u8], off: usize, is_le: bool) -> Result<u16, CoreError> {
+    let slice = data
+        .get(off..off + 2)
+        .ok_or_else(|| CoreError::PcapParseErr(StrBuf::from("u16 out of bounds")))?;
+    let arr = [slice[0], slice[1]];
+    Ok(if is_le {
+        u16::from_le_bytes(arr)
+    } else {
+        u16::from_be_bytes(arr)
+    })
+}
+
+fn read_u32_le(data: &[u8], off: usize) -> Result<u32, CoreError> {
+    read_u32(data, off, true)
+}
+
+fn read_u32(data: &[u8], off: usize, is_le: bool) -> Result<u32, CoreError> {
+    let slice = data
+        .get(off..off + 4)
+        .ok_or_else(|| CoreError::PcapParseErr(StrBuf::from("u32 out of bounds")))?;
+    let arr = [slice[0], slice[1], slice[2], slice[3]];
+    Ok(if is_le {
+        u32::from_le_bytes(arr)
+    } else {
+        u32::from_be_bytes(arr)
+    })
+}

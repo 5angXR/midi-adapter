@@ -1,0 +1,13 @@
+[package]
+name = "adapter_router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+adapter_core = { path = "../adapter_core" }
+serde = { workspace = true }
+thiserror = { workspace = true }

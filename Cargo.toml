@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/adapter_core",
+    "crates/adapter_infer",
+    "crates/adapter_router",
+    "crates/adapter_wasm",
+    "crates/adapter_bridge",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
+serde_json = "1.0"
+toml = { version = "1.1", default-features = false, features = ["serde", "parse", "display"] }
+thiserror = { version = "2.0", default-features = false }
+libm = "0.2"
+proptest = "1.6"
+tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
+tokio-tungstenite = "0.29"
+futures-util = "0.3"
+midir = "0.10"
+wasmi = "0.40"

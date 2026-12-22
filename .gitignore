@@ -1,0 +1,19 @@
+# Rust / Cargo build artifacts (keep Cargo.lock tracked per RS-DEP-01)
+/target/
+
+# Web / WASM build artifacts
+node_modules/
+dist/
+pkg/
+.vite/
+coverage/
+web/public/*.wasm
+
+# Tooling & temporary directories
+.coding-standard-repo/
+*.bak
+
+# Editor & OS files
+.DS_Store
+.vscode/
+.idea/

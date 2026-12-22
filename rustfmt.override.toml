@@ -1,0 +1,2 @@
+# Project Rustfmt overrides for Rust 2024 Edition
+edition = "2024"

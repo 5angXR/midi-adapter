@@ -1,0 +1,1115 @@
+id: rust-naming-argument
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'argument', 建议缩写为 'arg'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(argument)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: rust-naming-buffer
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'buffer', 建议缩写为 'buf'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(buffer)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: rust-naming-button
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'button', 建议缩写为 'btn'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(button)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: rust-naming-calculate
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'calculate', 建议缩写为 'calc'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(calculate)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: rust-naming-config
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'config', 建议缩写为 'cfg'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(config)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: rust-naming-context
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'context', 建议缩写为 'ctx'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(context)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: rust-naming-count
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'count', 建议缩写为 'cnt'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(count)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: rust-naming-current
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'current', 建议缩写为 'curr'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(current)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: rust-naming-device
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'device', 建议缩写为 'dev'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(device)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: rust-naming-event
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'event', 建议缩写为 'evt'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(event)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: rust-naming-initialize
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'initialize', 建议缩写为 'init'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(initialize)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: rust-naming-length
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'length', 建议缩写为 'len'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(length)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: rust-naming-message
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'message', 建议缩写为 'msg'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(message)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: rust-naming-number
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'number', 建议缩写为 'num'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(number)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: rust-naming-pointer
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'pointer', 建议缩写为 'ptr'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(pointer)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: rust-naming-previous
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'previous', 建议缩写为 'prev'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(previous)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: rust-naming-string
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'string', 建议缩写为 'str'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(string)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: rust-naming-value
+language: rust
+severity: warning
+message: "标识符 '$NAME' 包含 'value', 建议缩写为 'val'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: field_identifier
+        - kind: type_identifier
+    - pattern: $NAME
+    - regex: "(?i)(value)"
+    - not:
+        inside:
+          any:
+            - kind: use_declaration
+          stopBy: end
+---
+id: typescript-naming-argument
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'argument', 建议缩写为 'arg'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(argument)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: typescript-naming-buffer
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'buffer', 建议缩写为 'buf'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(buffer)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: typescript-naming-button
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'button', 建议缩写为 'btn'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(button)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: typescript-naming-calculate
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'calculate', 建议缩写为 'calc'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(calculate)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: typescript-naming-config
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'config', 建议缩写为 'cfg'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(config)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: typescript-naming-context
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'context', 建议缩写为 'ctx'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(context)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: typescript-naming-count
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'count', 建议缩写为 'cnt'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(count)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: typescript-naming-current
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'current', 建议缩写为 'curr'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(current)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: typescript-naming-device
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'device', 建议缩写为 'dev'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(device)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: typescript-naming-event
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'event', 建议缩写为 'evt'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(event)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: typescript-naming-initialize
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'initialize', 建议缩写为 'init'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(initialize)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: typescript-naming-length
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'length', 建议缩写为 'len'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(length)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: typescript-naming-message
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'message', 建议缩写为 'msg'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(message)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: typescript-naming-number
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'number', 建议缩写为 'num'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(number)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: typescript-naming-pointer
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'pointer', 建议缩写为 'ptr'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(pointer)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: typescript-naming-previous
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'previous', 建议缩写为 'prev'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(previous)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: typescript-naming-string
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'string', 建议缩写为 'str'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(string)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: typescript-naming-value
+language: typescript
+severity: warning
+message: "标识符 '$NAME' 包含 'value', 建议缩写为 'val'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(value)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-argument
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'argument', 建议缩写为 'arg'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(argument)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-buffer
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'buffer', 建议缩写为 'buf'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(buffer)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-button
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'button', 建议缩写为 'btn'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(button)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-calculate
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'calculate', 建议缩写为 'calc'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(calculate)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-config
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'config', 建议缩写为 'cfg'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(config)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-context
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'context', 建议缩写为 'ctx'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(context)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-count
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'count', 建议缩写为 'cnt'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(count)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-current
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'current', 建议缩写为 'curr'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(current)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-device
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'device', 建议缩写为 'dev'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(device)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-event
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'event', 建议缩写为 'evt'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(event)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-initialize
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'initialize', 建议缩写为 'init'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(initialize)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-length
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'length', 建议缩写为 'len'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(length)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-message
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'message', 建议缩写为 'msg'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(message)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-number
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'number', 建议缩写为 'num'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(number)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-pointer
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'pointer', 建议缩写为 'ptr'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(pointer)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-previous
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'previous', 建议缩写为 'prev'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(previous)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-string
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'string', 建议缩写为 'str'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(string)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end
+---
+id: tsx-naming-value
+language: tsx
+severity: warning
+message: "标识符 '$NAME' 包含 'value', 建议缩写为 'val'"
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: property_identifier
+        - kind: type_identifier
+        - kind: shorthand_property_identifier
+        - kind: shorthand_property_identifier_pattern
+        - kind: private_property_identifier
+    - pattern: $NAME
+    - regex: "(?i)(value)"
+    - not:
+        inside:
+          any:
+            - kind: import_statement
+            - kind: export_clause
+          stopBy: end

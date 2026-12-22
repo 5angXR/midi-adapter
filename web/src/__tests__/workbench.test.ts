@@ -1,0 +1,237 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+
+import { WasmClient } from "../engine/wasmClient";
+import { DEMO_AMP_SPEC_TOML, DEMO_PEDAL_SPEC_TOML } from "../presets/demoSpec";
+import { decodeBleMidiPkt, encodeBleMidiPkt } from "../transport/bleMidi";
+import { decodeBinWsFrame } from "../transport/bridgeWs";
+import { arrLen, u8Len } from "../utils/platform";
+
+async function loadRealWasm(): Promise<WasmClient> {
+  const wasmPath = resolve(__dirname, "../../public/adapter_wasm.wasm");
+  const bytes = new Uint8Array(readFileSync(wasmPath));
+  return WasmClient.fromBytes(bytes);
+}
+
+describe("adapter_wasm real binary integration", () => {
+  it("coalesces 100 burst updates and routes CC7 to SysEx", async () => {
+    const wasm = await loadRealWasm();
+    const r1 = wasm.loadSpec(DEMO_AMP_SPEC_TOML);
+    const r2 = wasm.loadSpec(DEMO_PEDAL_SPEC_TOML);
+    expect(r1.status).toBe("spec_loaded");
+    expect(r2.status).toBe("spec_loaded");
+
+    for (let i = 0; i < 100; i += 1) {
+      const resp = wasm.setParam("generic-amp-v1", "amp.drive", i * 10);
+      expect(resp.status).toBe("state");
+      if (resp.status === "state") {
+        expect(resp.pending_cnt).toBe(1);
+      }
+    }
+    const polled = wasm.pollOutbound(0);
+    expect(polled.status).toBe("outbound");
+    if (polled.status === "outbound") {
+      expect(arrLen(polled.frames)).toBe(1);
+      expect(polled.pending_cnt).toBe(0);
+    }
+
+    const routed = wasm.addRoute(
+      "foot-pedal-v1",
+      "pedal.exp1",
+      "generic-amp-v1",
+      "amp.drive",
+      false,
+    );
+    expect(routed.status).toBe("state");
+    const fed = wasm.feedInbound("foot-pedal-v1", [0xb0, 11, 127]);
+    expect(fed.status).toBe("inbound");
+    const out2 = wasm.pollOutbound(16);
+    expect(out2.status).toBe("outbound");
+    if (out2.status === "outbound") {
+      expect(arrLen(out2.frames)).toBe(1);
+      expect(out2.frames[0]?.dev_id).toBe("generic-amp-v1");
+    }
+  });
+
+  it("parses USBPCAP binary capture and executes full 4-stage APRE flow", async () => {
+    const wasm = await loadRealWasm();
+    const pcap = new Uint8Array([
+      0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 249, 0, 0, 0, 1,
+      0, 0, 0, 250, 0, 0, 0, 35, 0, 0, 0, 35, 0, 0, 0, 27, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 1, 3, 8, 0, 0, 0, 0x04, 0xf0, 0x7e, 0x7f, 0x07, 0x06, 0x01, 0xf7,
+    ]);
+    const parsed = wasm.parsePcap(pcap);
+    expect(parsed.status).toBe("pcap_parsed");
+    if (parsed.status === "pcap_parsed") {
+      expect(arrLen(parsed.evts)).toBe(1);
+      expect(parsed.evts[0]?.hex).toBe("F0 7E 7F 06 01 F7");
+    }
+
+    const quiet = [0, 1, 2, 3].map((i) => ({
+      ts_ms: i * 1000,
+      bytes: [0xf0, 0x00, 0x21, 0x45, 0x01, i, 0xf7],
+    }));
+    const active: number[][] = [];
+    for (let step = 0; step < 12; step += 1) {
+      if (step % 3 === 0) {
+        active.push([0xf0, 0x00, 0x21, 0x45, 0x01, (step + 5) & 0x7f, 0xf7]);
+      }
+      const rawVal = Math.floor((step * 2047) / 11);
+      const raw = [0x11, (rawVal & 0x07) << 5, (rawVal >> 3) & 0xff, 0x44];
+      let msbByte = 0;
+      for (let idx = 0; idx < 4; idx += 1) {
+        msbByte |= (((raw[idx] ?? 0) >> 7) & 1) << idx;
+      }
+      const wire = [
+        0xf0,
+        0x00,
+        0x21,
+        0x45,
+        0x12,
+        msbByte,
+        (raw[0] ?? 0) & 0x7f,
+        (raw[1] ?? 0) & 0x7f,
+        (raw[2] ?? 0) & 0x7f,
+        (raw[3] ?? 0) & 0x7f,
+      ];
+      let sum = 0;
+      for (let idx = 1; idx < arrLen(wire); idx += 1) {
+        sum = (sum + (wire[idx] ?? 0)) % 128;
+      }
+      wire.push((128 - sum) % 128, 0xf7);
+      active.push(wire);
+    }
+
+    const analysis = wasm.analyzeCapture(quiet, active);
+    expect(analysis.status).toBe("capture_analyzed");
+    if (analysis.status !== "capture_analyzed") {
+      return;
+    }
+    expect(arrLen(analysis.clusters)).toBe(1);
+    const cluster = analysis.clusters[0];
+    expect(cluster?.integrity).not.toBeNull();
+    if (cluster === undefined || cluster.integrity === null) {
+      return;
+    }
+    const payloads = cluster.frames.map((frame) => frame.slice(5, arrLen(frame) - 2));
+    const causal = wasm.inferSweep(payloads);
+    expect(causal.status).toBe("causal_result");
+    if (causal.status !== "causal_result") {
+      return;
+    }
+    const best = causal.candidates[0];
+    expect(best?.lens.bit_offset).toBe(13);
+    expect(best?.lens.bit_width).toBe(11);
+    const sample = cluster.frames[0];
+    if (best === undefined || sample === undefined) {
+      return;
+    }
+    const exported = wasm.exportSpec({
+      devId: "apre-test",
+      devName: "APRE Test",
+      sampleFrame: sample,
+      payloadSpan: { start_from_head: 5, end_from_tail: 2 },
+      integrity: cluster.integrity,
+      paramId: "drive",
+      inferred: best,
+      minVal: 0,
+      maxVal: 2047,
+    });
+    expect(exported.status).toBe("spec_exported");
+  });
+
+  it("roundtrips BLE-MIDI SysEx and decodes binary bridge WS frames", () => {
+    const sysex = new Uint8Array([0xf0, 0x7e, 0x7f, 0x06, 0x01, 0xf7]);
+    const blePkt = encodeBleMidiPkt(sysex, 1234);
+    const decoded = decodeBleMidiPkt([blePkt]);
+    expect(arrLen(decoded)).toBe(1);
+    expect(Array.from(decoded[0] ?? [])).toEqual(Array.from(sysex));
+
+    const wsFrame = new Uint8Array([1, 2, 0, 0, 0, 0, 0, 0, 0x01, 0xf4, 0xf0, 0xf7]);
+    const parsedWs = decodeBinWsFrame(wsFrame);
+    expect(parsedWs.dir).toBe("DevToHost");
+    expect(parsedWs.cable).toBe(2);
+    expect(parsedWs.tsUs).toBe(500);
+    expect(u8Len(parsedWs.bytes)).toBe(2);
+  });
+
+  it("executes WasmHook plugin transforms end-to-end inside adapter_wasm", async () => {
+    const wasm = await loadRealWasm();
+    // Minimal valid WASM module: memory(1), alloc()->0, pack/unpack XOR byte 0 with 0x55.
+    const pushSec = (out: number[], id: number, payload: readonly number[]): void => {
+      out.push(id, arrLen(payload), ...payload);
+    };
+    const pushExp = (out: number[], name: string, kind: number, idx: number): void => {
+      const chars = Array.from(name).map((ch) => ch.charCodeAt(0));
+      out.push(arrLen(chars), ...chars, kind, idx);
+    };
+    const mod: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    pushSec(mod, 1, [0x02, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7e]);
+    pushSec(mod, 3, [0x03, 0x00, 0x01, 0x01]);
+    pushSec(mod, 5, [0x01, 0x00, 0x01]);
+    const exp: number[] = [0x04];
+    pushExp(exp, "memory", 0x02, 0);
+    pushExp(exp, "alloc", 0x00, 0);
+    pushExp(exp, "pack", 0x00, 1);
+    pushExp(exp, "unpack", 0x00, 2);
+    pushSec(mod, 7, exp);
+    const fnAlloc = [0x00, 0x41, 0x00, 0x0b];
+    const fnXor = [
+      0x00, 0x20, 0x00, 0x20, 0x00, 0x2d, 0x00, 0x00, 0x41, 0xd5, 0x00, 0x73, 0x3a, 0x00, 0x00,
+      0x20, 0x00, 0xad, 0x42, 0x20, 0x86, 0x20, 0x01, 0xad, 0x84, 0x0b,
+    ];
+    pushSec(mod, 10, [
+      0x03,
+      arrLen(fnAlloc),
+      ...fnAlloc,
+      arrLen(fnXor),
+      ...fnXor,
+      arrLen(fnXor),
+      ...fnXor,
+    ]);
+    await wasm.registerPluginWasm(42, new Uint8Array(mod));
+
+    const hookSpec = `schema_version = 1
+
+[device]
+id = "hook-dev"
+name = "Hook Device"
+min_frame_interval_ms = 1
+
+[envelopes.hook_env]
+prefix = "F0 00 21 45 77"
+suffix = "F7"
+payload_span = { start_from_head = 5, end_from_tail = 1 }
+transforms = [
+  { kind = "WasmHook", plugin_id = 42 }
+]
+
+[[parameters]]
+id = "hook.val"
+label = "Hook Val"
+group = "Hook"
+scale = { kind = "Linear", raw_min = 0, raw_max = 127, phys_min = 0.0, phys_max = 1.0, unit = "" }
+
+[parameters.binding]
+kind = "sys_ex"
+write_envelope = "hook_env"
+write_template_unpacked = "12 34"
+write_lens = { bit_offset = 8, bit_width = 8, signed = false, endian = "Little" }
+`;
+    const loaded = wasm.loadSpec(hookSpec);
+    expect(loaded.status).toBe("spec_loaded");
+    const setResp = wasm.setParam("hook-dev", "hook.val", 0x5a);
+    expect(setResp.status).toBe("state");
+    const out = wasm.pollOutbound(0);
+    expect(out.status).toBe("outbound");
+    if (out.status === "outbound") {
+      expect(out.frames[0]?.bytes).toEqual([0xf0, 0x00, 0x21, 0x45, 0x77, 0x12 ^ 0x55, 0x5a, 0xf7]);
+      const decoded = wasm.feedInbound("hook-dev", out.frames[0]?.bytes ?? []);
+      expect(decoded.status).toBe("inbound");
+      if (decoded.status === "inbound") {
+        expect(decoded.updates[0]?.raw_val).toBe(0x5a);
+      }
+    }
+  });
+});

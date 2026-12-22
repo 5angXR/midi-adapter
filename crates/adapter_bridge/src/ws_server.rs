@@ -1,0 +1,369 @@
+use std::net::SocketAddr;
+use std::string::String as StrBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use adapter_core::{MidiSpec, parse_hex_bytes, parse_pcap_usb_midi};
+use adapter_router::{RouteRule, RouterEngine};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::to_string as to_json_str;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, watch};
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::Message as WsMsg;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
+
+use crate::error::BridgeError;
+use crate::mitm::{MidiPortBackend, TapEvt, now_us};
+use crate::protocol::{ClientCmd, ServerEvt, WireDir, encode_bin_ws_frame};
+use crate::wasm_host::WasmiPluginHost;
+
+/// Security and network configuration for the local WebSocket bridge daemon.
+#[derive(Debug, Clone)]
+pub struct BridgeCfg {
+    pub bind_addr: SocketAddr,
+    pub auth_token: StrBuf,
+    pub allowed_origins: Vec<StrBuf>,
+}
+
+/// Running handle for `adapter_bridge` WebSocket server.
+pub struct BridgeHandle {
+    local_addr: SocketAddr,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl BridgeHandle {
+    /// Returns the actual bound loopback address.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Signals background server tasks to shut down cleanly.
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+/// Starts the loopback-only, Origin+Token-authenticated WebSocket bridge server.
+pub async fn start_bridge_server(
+    cfg: BridgeCfg,
+    backend: Arc<dyn MidiPortBackend>,
+) -> Result<BridgeHandle, BridgeError> {
+    if !cfg.bind_addr.ip().is_loopback() {
+        return Err(BridgeError::NonLoopbackBind(format!("{}", cfg.bind_addr)));
+    }
+    let listener = TcpListener::bind(cfg.bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let router = Arc::new(Mutex::new(RouterEngine::new()));
+    let plugin_host = Arc::new(WasmiPluginHost::new());
+
+    spawn_pacing_loop(
+        Arc::clone(&router),
+        Arc::clone(&backend),
+        shutdown_rx.clone(),
+    );
+    spawn_accept_loop(listener, cfg, backend, router, plugin_host, shutdown_rx);
+
+    Ok(BridgeHandle {
+        local_addr,
+        shutdown_tx,
+    })
+}
+
+fn spawn_pacing_loop(
+    router: Arc<Mutex<RouterEngine>>,
+    backend: Arc<dyn MidiPortBackend>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let epoch = Instant::now();
+        let mut ticker = tokio::time::interval(Duration::from_millis(2));
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let now_ms = epoch.elapsed().as_millis() as u64;
+                    let ready = {
+                        let mut guard = router.lock().await;
+                        guard.poll_outbound(now_ms)
+                    };
+                    for (dev_id, bytes) in ready {
+                        let _ = backend.send_to_dev(&dev_id, &bytes);
+                        backend.emit_tap(TapEvt {
+                            dir: WireDir::RouterOut,
+                            cable: 0,
+                            ts_us: now_us(),
+                            bytes,
+                        });
+                    }
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn spawn_accept_loop(
+    listener: TcpListener,
+    cfg: BridgeCfg,
+    backend: Arc<dyn MidiPortBackend>,
+    router: Arc<Mutex<RouterEngine>>,
+    plugin_host: Arc<WasmiPluginHost>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _peer)) = accepted else {
+                        break;
+                    };
+                    let cfg_c = cfg.clone();
+                    let back_c = Arc::clone(&backend);
+                    let rtr_c = Arc::clone(&router);
+                    let host_c = Arc::clone(&plugin_host);
+                    let sd_c = shutdown_rx.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_ws_client(stream, cfg_c, back_c, rtr_c, host_c, sd_c).await;
+                    });
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn handle_ws_client(
+    stream: TcpStream,
+    cfg: BridgeCfg,
+    backend: Arc<dyn MidiPortBackend>,
+    router: Arc<Mutex<RouterEngine>>,
+    plugin_host: Arc<WasmiPluginHost>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), BridgeError> {
+    let ws = accept_hdr_async(stream, move |req: &Request, resp: Response| {
+        verify_handshake(req, &cfg).map(|()| resp)
+    })
+    .await
+    .map_err(|err| BridgeError::Ws(format!("{err}")))?;
+
+    let (mut sink, mut source) = ws.split();
+    let mut tap_rx = backend.subscribe_taps();
+
+    loop {
+        tokio::select! {
+            tap_res = tap_rx.recv() => {
+                if let Ok(tap) = tap_res {
+                    let bin = encode_bin_ws_frame(tap.dir, tap.cable, tap.ts_us, &tap.bytes);
+                    if sink.send(WsMsg::Binary(bin.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            next = source.next() => {
+                let Some(Ok(msg)) = next else {
+                    break;
+                };
+                if let WsMsg::Text(text) = msg {
+                    let evt = dispatch_cmd(
+                        &text,
+                        &backend,
+                        &router,
+                        &plugin_host,
+                    ).await;
+                    let json = to_json_str(&evt)?;
+                    if sink.send(WsMsg::Text(json.into())).await.is_err() {
+                        break;
+                    }
+                } else if matches!(msg, WsMsg::Close(_)) {
+                    break;
+                }
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_handshake(req: &Request, cfg: &BridgeCfg) -> Result<(), ErrorResponse> {
+    let origin = req
+        .headers()
+        .get("origin")
+        .and_then(|val| val.to_str().ok());
+    let origin_ok =
+        origin.is_some_and(|hdr| cfg.allowed_origins.iter().any(|allowed| allowed == hdr));
+    if !origin_ok {
+        return Err(http_reject(StatusCode::FORBIDDEN, "forbidden origin"));
+    }
+
+    let query = req.uri().query().unwrap_or("");
+    let token = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("token="));
+    let token_ok =
+        token.is_some_and(|tok| const_time_eq(tok.as_bytes(), cfg.auth_token.as_bytes()));
+    if !token_ok {
+        return Err(http_reject(StatusCode::UNAUTHORIZED, "invalid token"));
+    }
+    Ok(())
+}
+
+fn http_reject(status: StatusCode, reason: &'static str) -> ErrorResponse {
+    tokio_tungstenite::tungstenite::http::Response::builder()
+        .status(status)
+        .body(Some(StrBuf::from(reason)))
+        .unwrap_or_else(|_| ErrorResponse::new(Some(StrBuf::from(reason))))
+}
+
+fn const_time_eq(lhs: &[u8], rhs: &[u8]) -> bool {
+    if lhs.len() != rhs.len() {
+        return false;
+    }
+    let diff = lhs
+        .iter()
+        .zip(rhs.iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    diff == 0
+}
+
+async fn dispatch_cmd(
+    text: &str,
+    backend: &Arc<dyn MidiPortBackend>,
+    router: &Arc<Mutex<RouterEngine>>,
+    plugin_host: &Arc<WasmiPluginHost>,
+) -> ServerEvt {
+    let cmd: ClientCmd = match serde_json::from_str(text) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return ServerEvt::ErrEvt {
+                detail: format!("{err}"),
+            };
+        }
+    };
+    match cmd {
+        ClientCmd::Ping => ServerEvt::Pong,
+        ClientCmd::GetState => {
+            let guard = router.lock().await;
+            ServerEvt::StateSnap {
+                devs: guard.snapshots(),
+                routes: guard.routes().to_vec(),
+            }
+        }
+        ClientCmd::LoadSpec { toml } => match MidiSpec::from_toml(&toml) {
+            Ok(spec) => {
+                let mut guard = router.lock().await;
+                guard.register_dev(spec);
+                ServerEvt::StateSnap {
+                    devs: guard.snapshots(),
+                    routes: guard.routes().to_vec(),
+                }
+            }
+            Err(err) => ServerEvt::ErrEvt {
+                detail: format!("{err}"),
+            },
+        },
+        ClientCmd::SetParam {
+            dev_id,
+            param_id,
+            raw_val,
+        } => {
+            let mut guard = router.lock().await;
+            match guard.set_param_raw(&dev_id, &param_id, raw_val, plugin_host.as_ref()) {
+                Ok(()) => ServerEvt::ParamChanged {
+                    dev_id,
+                    param_id,
+                    raw_val,
+                },
+                Err(err) => ServerEvt::ErrEvt {
+                    detail: format!("{err}"),
+                },
+            }
+        }
+        ClientCmd::AddRoute {
+            src_dev_id,
+            src_param_id,
+            dst_dev_id,
+            dst_param_id,
+            invert,
+        } => {
+            let mut guard = router.lock().await;
+            let rule = RouteRule {
+                src_dev_id,
+                src_param_id,
+                dst_dev_id,
+                dst_param_id,
+                invert,
+            };
+            match guard.add_route(rule) {
+                Ok(()) => ServerEvt::StateSnap {
+                    devs: guard.snapshots(),
+                    routes: guard.routes().to_vec(),
+                },
+                Err(err) => ServerEvt::ErrEvt {
+                    detail: format!("{err}"),
+                },
+            }
+        }
+        ClientCmd::ReplayWire { dir, hex } => match parse_hex_bytes(&hex) {
+            Ok(bytes) => {
+                let send_res = match dir {
+                    WireDir::HostToDev | WireDir::RouterOut => {
+                        backend.send_to_dev("replay", &bytes)
+                    }
+                    WireDir::DevToHost => backend.send_to_host(&bytes),
+                };
+                backend.emit_tap(TapEvt {
+                    dir,
+                    cable: 0,
+                    ts_us: now_us(),
+                    bytes,
+                });
+                match send_res {
+                    Ok(()) => ServerEvt::Pong,
+                    Err(err) => ServerEvt::ErrEvt {
+                        detail: format!("{err}"),
+                    },
+                }
+            }
+            Err(err) => ServerEvt::ErrEvt {
+                detail: format!("{err}"),
+            },
+        },
+        ClientCmd::IngestPcapHex { hex } => {
+            match parse_hex_bytes(&hex).and_then(|bytes| parse_pcap_usb_midi(&bytes)) {
+                Ok((_fmt, evts)) => {
+                    let frame_cnt = evts.len();
+                    for evt in evts {
+                        let dir = match evt.dir {
+                            adapter_core::UsbDir::HostToDev => WireDir::HostToDev,
+                            adapter_core::UsbDir::DevToHost => WireDir::DevToHost,
+                        };
+                        backend.emit_tap(TapEvt {
+                            dir,
+                            cable: evt.cable,
+                            ts_us: evt.ts_us,
+                            bytes: evt.bytes,
+                        });
+                    }
+                    ServerEvt::PcapIngested { frame_cnt }
+                }
+                Err(err) => ServerEvt::ErrEvt {
+                    detail: format!("{err}"),
+                },
+            }
+        }
+    }
+}

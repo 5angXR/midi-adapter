@@ -1,0 +1,395 @@
+use std::string::String as StrBuf;
+
+use adapter_core::{
+    BitLens, BitOrder, Endian, FrameSpan, IntegrityAlgebra, IntegrityCodec, IntegrityDomain,
+    IntegritySpec, LogicalFrame, MidiSpec, NoopPluginHost, StreamTransform, encode_integrity_bytes,
+    eval_integrity, pack_msb_block, write_bits,
+};
+use adapter_infer::{
+    ColRole, SynthSpecArgs, TimestampedFrame, build_midpoint_replay, cluster_active_frames,
+    infer_monotonic_sweep, infer_snapshot_diff, infer_switch_toggle, learn_quiet_mask,
+    profile_cluster, solve_integrity, synthesize_midispec,
+};
+
+struct XorShift64 {
+    state: u64,
+}
+
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+
+    fn gen_range(&mut self, max_excl: u64) -> u64 {
+        self.next_u64() % max_excl
+    }
+}
+
+fn build_wire_frame(
+    prefix: &[u8],
+    raw: &[u8],
+    transform: StreamTransform,
+    crc_alg: IntegrityAlgebra,
+    ck_len: usize,
+    codec: IntegrityCodec,
+) -> Vec<u8> {
+    let StreamTransform::MsbBlockPack {
+        data_bytes_per_block,
+        bit_order,
+        msb_at_head,
+    } = transform
+    else {
+        unreachable!("benchmark uses MsbBlockPack");
+    };
+    let wire_payload = pack_msb_block(raw, data_bytes_per_block, bit_order, msb_at_head).unwrap();
+    let mut frame = Vec::new();
+    frame.extend_from_slice(prefix);
+    frame.extend_from_slice(&wire_payload);
+    let ck = eval_integrity(crc_alg, &frame[1..]).unwrap();
+    let ck_bytes = encode_integrity_bytes(ck, ck_len, codec).unwrap();
+    frame.extend_from_slice(&ck_bytes);
+    frame.push(0xF7);
+    frame
+}
+
+#[test]
+fn blind_reverse_benchmark_32_trials() {
+    let mut rng = XorShift64::new(0xC0DE_5EED_CAFE_BABEu64);
+    let prefix = [0xF0u8, 0x00, 0x21, 0x45, 0x12];
+
+    let cfgs: &[(u8, usize, IntegrityCodec)] = &[
+        (7, 1, IntegrityCodec::U7Be),
+        (8, 2, IntegrityCodec::U7Be),
+        (14, 2, IntegrityCodec::U7Be),
+        (14, 2, IntegrityCodec::U7Le),
+    ];
+    let bit_orders = [BitOrder::LsbFirst, BitOrder::MsbFirst];
+    let mut trial = 0usize;
+
+    for &(width_bits, ck_len, codec) in cfgs {
+        for in_bits in [7u8, 8u8] {
+            for reflect in [false, true] {
+                for &bit_order in &bit_orders {
+                    let msb_at_head = trial.is_multiple_of(2);
+                    trial += 1;
+
+                    let poly_mask = (1u32 << width_bits) - 1;
+                    // Odd non-zero polynomial covering high terms for realistic CRC avalanche.
+                    let poly =
+                        ((rng.next_u64() as u32) | 1u32 | (1u32 << (width_bits - 1))) & poly_mask;
+                    let init = (rng.next_u64() as u32) & poly_mask;
+                    let xor_out = (rng.next_u64() as u32) & poly_mask;
+                    let crc_alg = IntegrityAlgebra::PolyCrc {
+                        width_bits,
+                        in_bits_per_byte: in_bits,
+                        poly,
+                        init,
+                        xor_out,
+                        reflect,
+                    };
+                    let transform = StreamTransform::MsbBlockPack {
+                        data_bytes_per_block: 7,
+                        bit_order,
+                        msb_at_head,
+                    };
+                    let endian = if trial.is_multiple_of(2) {
+                        Endian::Little
+                    } else {
+                        Endian::Big
+                    };
+                    // Pick a cross-byte 11-bit lens inside a 6-byte raw payload.
+                    let raw_len = 6usize;
+                    let bit_offset = 1 + (rng.gen_range(28) as usize);
+                    let true_offset = if bit_offset.is_multiple_of(8) {
+                        bit_offset + 3
+                    } else {
+                        bit_offset
+                    };
+                    let lens = BitLens {
+                        bit_offset: true_offset,
+                        bit_width: 11,
+                        signed: false,
+                        endian,
+                    };
+                    let mut base_raw = vec![0u8; raw_len];
+                    for byte in &mut base_raw {
+                        *byte = rng.next_u64() as u8;
+                    }
+
+                    // Interleave rolling-counter background heartbeats to test Stage 1 filter.
+                    let quiet: Vec<TimestampedFrame> = (0..5u64)
+                        .map(|idx| TimestampedFrame {
+                            ts_ms: idx * 1000,
+                            bytes: vec![0xF0, 0x00, 0x21, 0x45, 0x01, idx as u8, 0xF7],
+                        })
+                        .collect();
+                    let bg_mask = learn_quiet_mask(&quiet, 3);
+
+                    let mut captured = Vec::new();
+                    for step in 0..16i64 {
+                        if step % 3 == 0 {
+                            captured.push(vec![
+                                0xF0,
+                                0x00,
+                                0x21,
+                                0x45,
+                                0x01,
+                                ((step + 10) as u8) & 0x7F,
+                                0xF7,
+                            ]);
+                        }
+                        let val = (step * 2047) / 15;
+                        let raw = write_bits(&base_raw, lens, val).unwrap();
+                        captured.push(build_wire_frame(
+                            &prefix, &raw, transform, crc_alg, ck_len, codec,
+                        ));
+                    }
+
+                    let clusters = cluster_active_frames(&captured, &bg_mask);
+                    assert_eq!(
+                        clusters.len(),
+                        1,
+                        "trial {trial}: expected 1 active cluster"
+                    );
+                    let cluster = &clusters[0];
+                    assert_eq!(
+                        cluster.frames.len(),
+                        16,
+                        "trial {trial}: missing sweep frames"
+                    );
+
+                    // Stage 2 profiling sanity check.
+                    let profiles = profile_cluster(&cluster.frames);
+                    assert_eq!(profiles.last().map(|p| p.role), Some(ColRole::Eox));
+
+                    // Stage 3 GF(2) CRC blind recovery.
+                    let solved = solve_integrity(&cluster.frames).unwrap_or_else(|err| {
+                        panic!("trial {trial} failed solve_integrity: {err}")
+                    });
+                    assert!(
+                        solved.is_canonical_crc,
+                        "trial {trial}: expected canonical CRC"
+                    );
+                    match solved.spec.alg {
+                        IntegrityAlgebra::PolyCrc {
+                            width_bits: s_w,
+                            in_bits_per_byte: s_in,
+                            poly: s_poly,
+                            init: s_init,
+                            reflect: s_ref,
+                            ..
+                        } => {
+                            assert_eq!(s_w, width_bits, "trial {trial}: width mismatch");
+                            assert_eq!(s_in, in_bits, "trial {trial}: in_bits mismatch");
+                            assert_eq!(s_poly, poly, "trial {trial}: poly mismatch");
+                            assert_eq!(s_init, 0, "trial {trial}: expected canonical init=0");
+                            assert_eq!(s_ref, reflect, "trial {trial}: reflect mismatch");
+                        }
+                        other => panic!("trial {trial}: expected PolyCrc, got {other:?}"),
+                    }
+
+                    // Functional equivalence check on 32 freshly generated unseen random payloads.
+                    let start = solved.spec.input_span.start_from_head;
+                    let end_tail = solved.spec.input_span.end_from_tail;
+                    for _ in 0..32 {
+                        let unseen_raw: Vec<u8> =
+                            (0..raw_len).map(|_| rng.next_u64() as u8).collect();
+                        let unseen_frame = build_wire_frame(
+                            &prefix,
+                            &unseen_raw,
+                            transform,
+                            crc_alg,
+                            ck_len,
+                            codec,
+                        );
+                        let expected_ck = eval_integrity(
+                            crc_alg,
+                            &unseen_frame[1..unseen_frame.len() - 1 - ck_len],
+                        )
+                        .unwrap();
+                        let actual_ck = eval_integrity(
+                            solved.spec.alg,
+                            &unseen_frame[start..unseen_frame.len() - end_tail],
+                        )
+                        .unwrap();
+                        assert_eq!(actual_ck, expected_ck, "trial {trial}: unseen CRC mismatch");
+                    }
+
+                    // Stage 4 blind transform + cross-byte 11-bit lens recovery.
+                    let payload_span = FrameSpan {
+                        start_from_head: prefix.len(),
+                        end_from_tail: 1 + ck_len,
+                    };
+                    let payloads: Vec<Vec<u8>> = cluster
+                        .frames
+                        .iter()
+                        .map(|frame| {
+                            frame[payload_span.start_from_head
+                                ..(frame.len() - payload_span.end_from_tail)]
+                                .to_vec()
+                        })
+                        .collect();
+                    let inferred = infer_monotonic_sweep(&payloads).unwrap_or_else(|err| {
+                        panic!("trial {trial} failed infer_monotonic_sweep: {err}")
+                    });
+                    let best = &inferred[0];
+                    assert_eq!(
+                        best.transform, transform,
+                        "trial {trial}: transform mismatch (got {:?}, expected {:?})",
+                        best.transform, transform
+                    );
+                    assert_eq!(
+                        best.lens, lens,
+                        "trial {trial}: lens mismatch (got {:?}, expected {:?})",
+                        best.lens, lens
+                    );
+
+                    // Verify synthesized `.midispec.toml` parses cleanly and roundtrips midpoint replay.
+                    let spec = synthesize_midispec(SynthSpecArgs {
+                        dev_id: "blind-dev",
+                        dev_name: "Blind Dev",
+                        sample_frame: &cluster.frames[0],
+                        payload_span,
+                        integrity: solved.spec,
+                        param_id: "knob.drive",
+                        inferred: best,
+                    })
+                    .unwrap();
+                    let toml_text = spec.to_toml().unwrap();
+                    let reparsed = MidiSpec::from_toml(&toml_text).unwrap();
+                    let replay = build_midpoint_replay(&reparsed, "knob.drive", 0, 2047).unwrap();
+                    let host = NoopPluginHost;
+                    let decoded = reparsed
+                        .decode_inbound(&LogicalFrame::SysEx(replay), &host)
+                        .unwrap();
+                    assert_eq!(decoded, vec![(StrBuf::from("knob.drive"), 1023)]);
+                }
+            }
+        }
+    }
+    assert_eq!(trial, 32);
+}
+
+#[test]
+fn modsum_bitxor_toggle_and_snapshot_diff() {
+    // ModSum cluster.
+    let mut mod_frames = Vec::new();
+    for val in [0u8, 17, 42, 88, 120] {
+        let mut frame = vec![0xF0, 0x00, 0x21, 0x45, 0x02, val];
+        let ck = eval_integrity(
+            IntegrityAlgebra::ModSum {
+                modulus: 128,
+                init: 0,
+                twos_complement: true,
+                out_mask: 0x7F,
+            },
+            &frame[1..],
+        )
+        .unwrap() as u8;
+        frame.push(ck);
+        frame.push(0xF7);
+        mod_frames.push(frame);
+    }
+    let solved_mod = solve_integrity(&mod_frames).unwrap();
+    assert!(!solved_mod.is_canonical_crc);
+    assert!(matches!(
+        solved_mod.spec.alg,
+        IntegrityAlgebra::ModSum {
+            modulus: 128,
+            twos_complement: true,
+            ..
+        }
+    ));
+
+    // BitXor cluster.
+    let mut xor_frames = Vec::new();
+    for val in [1u8, 19, 63, 99, 125] {
+        let mut frame = vec![0xF0, 0x00, 0x21, 0x45, 0x03, val];
+        let ck = eval_integrity(
+            IntegrityAlgebra::BitXor {
+                init: 0x15,
+                out_mask: 0x7F,
+            },
+            &frame[1..],
+        )
+        .unwrap() as u8;
+        frame.push(ck);
+        frame.push(0xF7);
+        xor_frames.push(frame);
+    }
+    let solved_xor = solve_integrity(&xor_frames).unwrap();
+    assert!(matches!(
+        solved_xor.spec.alg,
+        IntegrityAlgebra::BitXor { .. }
+    ));
+
+    // Switch toggle causal inference.
+    let states = [false, true, false, true];
+    let toggle_payloads: Vec<Vec<u8>> = states
+        .iter()
+        .map(|&on| {
+            let raw = [0x12u8, if on { 0x48 } else { 0x40 }, 0x99];
+            pack_msb_block(&raw, 7, BitOrder::LsbFirst, true).unwrap()
+        })
+        .collect();
+    let toggle_hits = infer_switch_toggle(&toggle_payloads, &states).unwrap();
+    assert_eq!(toggle_hits[0].lens.bit_width, 1);
+    assert_eq!(toggle_hits[0].min_val, 0);
+    assert_eq!(toggle_hits[0].max_val, 1);
+
+    // Snapshot XOR diff.
+    let base_dump = [0xAAu8, 0x55, 0x00, 0xFF, 0x11];
+    let tweaked_lens = BitLens {
+        bit_offset: 13,
+        bit_width: 11,
+        signed: false,
+        endian: Endian::Little,
+    };
+    let tweaked_dump = write_bits(&base_dump, tweaked_lens, 0x7FF).unwrap();
+    let tx = StreamTransform::MsbBlockPack {
+        data_bytes_per_block: 7,
+        bit_order: BitOrder::MsbFirst,
+        msb_at_head: false,
+    };
+    let p0 = pack_msb_block(&base_dump, 7, BitOrder::MsbFirst, false).unwrap();
+    let p1 = pack_msb_block(&tweaked_dump, 7, BitOrder::MsbFirst, false).unwrap();
+    let diff_lens = infer_snapshot_diff(&p0, &p1, &[tx], Endian::Little).unwrap();
+    // Base bits may already match some bits of 0x7FF; ensure changed range sits inside 13..24.
+    assert!(diff_lens.bit_offset >= 13);
+    assert!(diff_lens.bit_offset + usize::from(diff_lens.bit_width) <= 24);
+    let flipped = write_bits(&base_dump, tweaked_lens, 0x7FF).unwrap();
+    let full_diff = {
+        let b0 = write_bits(&base_dump, tweaked_lens, 0).unwrap();
+        let p_a = pack_msb_block(&b0, 7, BitOrder::MsbFirst, false).unwrap();
+        let p_b = pack_msb_block(&flipped, 7, BitOrder::MsbFirst, false).unwrap();
+        infer_snapshot_diff(&p_a, &p_b, &[tx], Endian::Little).unwrap()
+    };
+    assert_eq!(full_diff, tweaked_lens);
+
+    // Keep unused IntegrityDomain / IntegritySpec import clean check.
+    let _ = (
+        IntegrityDomain::Wire,
+        IntegritySpec {
+            domain: IntegrityDomain::Wire,
+            input_span: FrameSpan {
+                start_from_head: 1,
+                end_from_tail: 2,
+            },
+            target_span: FrameSpan {
+                start_from_head: 6,
+                end_from_tail: 1,
+            },
+            codec: IntegrityCodec::U7Be,
+            alg: solved_mod.spec.alg,
+        },
+    );
+}

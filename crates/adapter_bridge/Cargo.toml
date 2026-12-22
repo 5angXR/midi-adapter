@@ -1,0 +1,21 @@
+[package]
+name = "adapter_bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+adapter_core = { path = "../adapter_core" }
+adapter_infer = { path = "../adapter_infer" }
+adapter_router = { path = "../adapter_router" }
+futures-util = { workspace = true }
+midir = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+wasmi = { workspace = true }

@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "jsx": "react-jsx",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "typeRoots": ["./web/node_modules/@types"],
+    "types": ["node"]
+  },
+  "include": ["web/src/**/*"],
+  "exclude": ["node_modules", "web/node_modules", "web/dist", "target", "coverage"]
+}
