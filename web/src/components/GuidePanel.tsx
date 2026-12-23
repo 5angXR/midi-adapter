@@ -95,8 +95,11 @@ export function GuidePanel(props: GuidePanelProps): ReactElement {
         <div className="hex-log top-gap">
           <div className="hex-line"># List OS MIDI ports: adapter_bridge.exe --list-ports</div>
           <div className="hex-line">
-            # Live Windows USBPcap (auto-detects USBPcapCMD): adapter_bridge.exe --usbpcap
-            \\.\USBPcap1
+            # Live Windows USBPcap (auto-detects USBPcapCMD and all USB hubs): adapter_bridge.exe
+            --usbpcap auto
+          </div>
+          <div className="hex-line">
+            # Check installed USBPcap driver and hubs: adapter_bridge.exe --usbpcap-list
           </div>
           <div className="hex-line">
             # Windows loopMIDI MITM: adapter_bridge.exe --hw-in MyDev --hw-out MyDev --host-in

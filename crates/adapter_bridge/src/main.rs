@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use adapter_bridge::{
-    BridgeCfg, MidiPortBackend, MidirBackend, PortConnectCfg, pump_pcap_stream,
-    spawn_usbpcap_stream, start_bridge_server, start_static_web_server,
+    BridgeCfg, MidiPortBackend, MidirBackend, PortConnectCfg, list_usbpcap_interfaces,
+    pump_pcap_stream, start_bridge_server, start_static_web_server, start_usbpcap_capture,
 };
 
 struct CliOpts {
     show_help: bool,
     list_ports: bool,
+    list_usbpcap: bool,
     bind_addr: StrBuf,
     token: StrBuf,
     origins: Vec<StrBuf>,
@@ -37,6 +38,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = Arc::new(MidirBackend::new());
     if opts.list_ports {
         print_ports(&backend.list_ports());
+        return Ok(());
+    }
+    if opts.list_usbpcap {
+        let (exe, ifs) = list_usbpcap_interfaces()?;
+        println!("USBPcapCMD: {}", exe.display());
+        if ifs.is_empty() {
+            println!("No USBPcap root-hub interfaces found.");
+            println!(
+                "Install the USBPcap kernel driver (e.g. `winget install --id desowin.USBPcap`) and reboot Windows."
+            );
+        } else {
+            for iface in ifs {
+                println!("  {}  ({})", iface.path, iface.desc);
+            }
+        }
         return Ok(());
     }
 
@@ -100,14 +116,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some(hub_dev) = opts.usbpcap_dev {
-        let (exe, _task) = spawn_usbpcap_stream(
+        let (exe, hubs) = start_usbpcap_capture(
             &hub_dev,
             Arc::clone(&backend_dyn),
             handle.subscribe_shutdown(),
         )?;
         println!(
-            "Streaming live USBPcap capture from {} via {}",
-            hub_dev,
+            "Streaming live USBPcap capture from {:?} via {}",
+            hubs,
             exe.display()
         );
     }
@@ -151,6 +167,7 @@ fn parse_cli_opts() -> Result<CliOpts, Box<dyn std::error::Error>> {
     let mut opts = CliOpts {
         show_help: false,
         list_ports: false,
+        list_usbpcap: false,
         bind_addr: env::var("ADAPTER_BRIDGE_ADDR")
             .unwrap_or_else(|_| StrBuf::from("127.0.0.1:17440")),
         token: env::var("ADAPTER_BRIDGE_TOKEN").unwrap_or_else(|_| generate_ephemeral_token()),
@@ -174,11 +191,12 @@ fn parse_cli_opts() -> Result<CliOpts, Box<dyn std::error::Error>> {
         usbpcap_dev: None,
     };
 
-    let mut args = env::args().skip(1);
+    let mut args = env::args().skip(1).peekable();
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "-h" | "--help" => opts.show_help = true,
             "--list-ports" => opts.list_ports = true,
+            "--usbpcap-list" => opts.list_usbpcap = true,
             "--no-web" => opts.no_web = true,
             "--pcap-stdin" => opts.pcap_stdin = true,
             "--addr" => opts.bind_addr = next_val(&mut args, "--addr")?,
@@ -200,7 +218,15 @@ fn parse_cli_opts() -> Result<CliOpts, Box<dyn std::error::Error>> {
             "--pcap-file" => {
                 opts.pcap_file = Some(PathBuf::from(next_val(&mut args, "--pcap-file")?))
             }
-            "--usbpcap" => opts.usbpcap_dev = Some(next_val(&mut args, "--usbpcap")?),
+            "--usbpcap" => {
+                let next_is_val = args.peek().is_some_and(|cand| !cand.starts_with('-'));
+                let target = if next_is_val {
+                    args.next().unwrap_or_else(|| StrBuf::from("auto"))
+                } else {
+                    StrBuf::from("auto")
+                };
+                opts.usbpcap_dev = Some(target);
+            }
             other => return Err(format!("unknown flag: {other} (use --help)").into()),
         }
     }
@@ -253,8 +279,9 @@ fn print_help() {
     println!("  --virtual-mitm <PREFIX> Create Unix ALSA/CoreMIDI virtual MITM ports");
     println!("  --pcap-stdin            Stream live USBPcap/usbmon PCAP/PCAPNG from stdin");
     println!("  --pcap-file <PATH>      Ingest an offline PCAP/PCAPNG capture on startup");
+    println!("  --usbpcap-list          List detected USBPcap root-hub interfaces and exit");
     println!(
-        "  --usbpcap <HUB>         Auto-locate USBPcapCMD and stream live capture (e.g. \\\\.\\USBPcap1)"
+        "  --usbpcap [TARGET]      Auto-capture all USBPcap hubs (`auto`, `1`, or `\\\\.\\USBPcap1`)"
     );
 }
 

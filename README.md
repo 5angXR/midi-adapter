@@ -82,10 +82,10 @@ Open Web Workbench: http://127.0.0.1:5173/?bridge=127.0.0.1:17440&token=...
   ```powershell
   .\adapter_bridge.exe --hw-in "MySynth" --hw-out "MySynth" --host-in "MA-FromApp" --host-out "MA-ToApp"
   ```
-- **Live Windows `USBPcap` capture (dynamic auto-discovery, no hardcoded install path)**:
-  `adapter_bridge.exe` automatically searches `USBPCAP_CMD`, `PATH`, `%ProgramFiles%`, `%ProgramFiles(x86)%`, `%LOCALAPPDATA%`, and the Windows Registry (`HKLM\SOFTWARE\USBPcap`):
+- **Live Windows `USBPcap` capture (dynamic auto-discovery, no hardcoded install path or hub path)**:
+  `adapter_bridge.exe` automatically searches `USBPCAP_CMD`, `PATH`, `%ProgramFiles%`, `%ProgramFiles(x86)%`, `%LOCALAPPDATA%`, and the Windows Registry (`HKLM\SOFTWARE\USBPcap`), and `--usbpcap auto` captures all detected USB root hubs simultaneously (or use `--usbpcap 1` / `--usbpcap-list`):
   ```powershell
-  .\adapter_bridge.exe --usbpcap \\.\USBPcap1
+  .\adapter_bridge.exe --usbpcap auto
   ```
 - **Pipe any external capture tool over stdin (`USBPcapCMD` / `dumpcap`)**:
   ```sh
@@ -128,7 +128,8 @@ Open Web Workbench: http://127.0.0.1:5173/?bridge=127.0.0.1:17440&token=...
 | `--host-in <SUBSTR>` | none | Connect virtual/loopMIDI host input (for Windows MITM) |
 | `--host-out <SUBSTR>` | none | Connect virtual/loopMIDI host output (for Windows MITM) |
 | `--virtual-mitm <PREFIX>` | none | Create Unix virtual MIDI ports with prefix (Linux/macOS only) |
-| `--usbpcap <HUB>` | none | Auto-locate `USBPcapCMD` (env/PATH/Registry) and stream live capture |
+| `--usbpcap-list` | - | Print detected `USBPcap` root-hub interfaces and exit |
+| `--usbpcap [TARGET]` | none | Auto-locate `USBPcapCMD` and stream all hubs (`auto`), a hub number (`1`), or full path |
 | `--pcap-stdin` | off | Stream live `pcap` / `pcapng` USB-MIDI traffic from `stdin` |
 | `--pcap-file <PATH>` | none | Replay a `.pcap` / `.pcapng` file into the live WebSocket stream |
 

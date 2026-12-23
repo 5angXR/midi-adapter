@@ -80,14 +80,18 @@
 
 #### 方法 B2: `adapter_bridge.exe` 实时 USBPcap 流 (边调官方软件边实时看帧)
 
-1. 从 [Releases](https://github.com/5angXR/midi-adapter/releases) 下载 `midi-adapter-windows-x64.zip` 并解压.
-2. 以管理员权限打开终端 (读取 USB 内核流需要管理员权限), 运行:
+1. 确保系统已安装 USBPcap 内核驱动 (`winget install --id desowin.USBPcap`, 装完**需重启一次 Windows**).
+2. 从 [Releases](https://github.com/5angXR/midi-adapter/releases) 下载 `midi-adapter-windows-x64.zip` 并解压.
+3. 以管理员权限打开终端, 先检查可用接口或直接一键全监听:
    ```powershell
-   .\adapter_bridge.exe --usbpcap \\.\USBPcap1
+   # 可选: 检查 USBPcap 驱动和可用根集线器
+   .\adapter_bridge.exe --usbpcap-list
+
+   # 推荐: 自动监听所有 USB 根集线器 (无需手动填 \\.\USBPcap1, 也支持 --usbpcap 1)
+   .\adapter_bridge.exe --usbpcap auto
    ```
-   - `adapter_bridge.exe` 会自动从 `USBPCAP_CMD`,`PATH`,`%ProgramFiles%`,`%ProgramFiles(x86)%` 与 Windows 注册表定位 `USBPcapCMD.exe`, 无需手写安装路径.
-   - 如果你的硬件挂在另一个 USB 根集线器, 把 `USBPcap1` 换成 `USBPcap2` 或 `USBPcap3`.
-3. 终端会打印一条自动连接链接:
+   - `adapter_bridge.exe` 会自动定位 `USBPcapCMD.exe` (支持 `USBPCAP_CMD`, `PATH`, `%ProgramFiles%`, 注册表) 并自动附加 `-A` 参数直连二进制流, 彻底绕开 PowerShell 5.1 管道编码问题.
+4. 终端会打印一条自动连接链接:
    ```text
    Open Web Workbench: http://127.0.0.1:5173/?bridge=127.0.0.1:17440&token=...
    ```

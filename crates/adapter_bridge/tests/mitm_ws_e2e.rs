@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use adapter_bridge::{
     BridgeCfg, BridgeError, ClientCmd, LoopbackMitmBackend, MidiPortBackend, PortConnectCfg,
-    ServerEvt, WasmiPluginHost, WireDir, decode_bin_ws_frame, find_usbpcap_in_dirs,
-    pump_pcap_stream, start_bridge_server, start_static_web_server,
+    ServerEvt, UsbpcapIf, WasmiPluginHost, WireDir, build_usbpcap_args, decode_bin_ws_frame,
+    find_usbpcap_in_dirs, normalize_usbpcap_target, parse_usbpcap_interfaces, pump_pcap_stream,
+    start_bridge_server, start_static_web_server,
 };
 use adapter_core::PluginHost;
 use futures_util::{SinkExt, StreamExt};
@@ -405,5 +406,33 @@ fn finds_usbpcap_dynamically_in_search_dirs() {
 
     assert_eq!(find_usbpcap_in_dirs(std::slice::from_ref(&empty_dir)), None);
     assert_eq!(find_usbpcap_in_dirs(&[empty_dir, hit_dir]), Some(fake_bin));
+    assert_eq!(
+        build_usbpcap_args(r"\\.\USBPcap1"),
+        ["-d", r"\\.\USBPcap1", "-A", "-o", "-"]
+    );
+    assert_eq!(normalize_usbpcap_target(""), "auto");
+    assert_eq!(normalize_usbpcap_target("AUTO"), "auto");
+    assert_eq!(normalize_usbpcap_target("2"), r"\\.\USBPcap2");
+    assert_eq!(normalize_usbpcap_target("USBPcap3"), r"\\.\USBPcap3");
+    assert_eq!(normalize_usbpcap_target(r"\\.\USBPcap4"), r"\\.\USBPcap4");
+
+    let extcap_out = "\
+extcap {version=1.5.4.0}\n\
+interface {value=\\\\.\\USBPcap1}{display=USBPcap1}\n\
+interface {value=\\\\.\\USBPcap2}{display=USBPcap2}\n";
+    assert_eq!(
+        parse_usbpcap_interfaces(extcap_out),
+        vec![
+            UsbpcapIf {
+                path: StrBuf::from(r"\\.\USBPcap1"),
+                desc: StrBuf::from("USBPcap1"),
+            },
+            UsbpcapIf {
+                path: StrBuf::from(r"\\.\USBPcap2"),
+                desc: StrBuf::from("USBPcap2"),
+            },
+        ]
+    );
+    assert!(parse_usbpcap_interfaces("").is_empty());
     let _ = std::fs::remove_dir_all(&base);
 }

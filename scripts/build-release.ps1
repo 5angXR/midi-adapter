@@ -44,8 +44,8 @@ try {
     Write-Host "Or list connected Windows MIDI ports first:"
     Write-Host "  .\dist-bundle\adapter_bridge.exe --list-ports"
     Write-Host ""
-    Write-Host "Or auto-locate USBPcapCMD and stream a live USB root hub capture:"
-    Write-Host "  .\dist-bundle\adapter_bridge.exe --usbpcap \\.\USBPcap1"
+    Write-Host "Or auto-capture all detected Windows USBPcap root hubs:"
+    Write-Host "  .\dist-bundle\adapter_bridge.exe --usbpcap auto"
 } finally {
     Pop-Location
 }
