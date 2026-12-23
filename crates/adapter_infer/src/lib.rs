@@ -4,6 +4,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod assist;
 pub mod baseline;
 pub mod causal;
 pub mod error;
@@ -11,6 +12,10 @@ pub mod profile;
 pub mod registry;
 pub mod solver;
 
+pub use assist::{
+    AnnotationSuggestionDto, ColBehaviorDto, ColBehaviorKind, FrameAssistReport, FrameFamilyDto,
+    SuggestionLayer, inspect_frames,
+};
 pub use baseline::{
     BackgroundMask, FrameCluster, TimestampedFrame, cluster_active_frames, learn_quiet_mask,
 };
@@ -21,8 +26,8 @@ pub use causal::{
 pub use error::InferError;
 pub use profile::{ColProfile, ColRole, profile_cluster};
 pub use registry::{
-    ChunkStreamLearner, DirectedFrame, FieldAnnotation, FieldRole, HandshakePairLearner,
-    LearnerCtx, LearnerFinding, LearnerRegistry, ProtocolLearner, UserAnnotations,
-    synthesize_tx_spec,
+    AnnotationScope, BitSlice, ChunkStreamLearner, DirectedFrame, FieldAnnotation, FieldCodec,
+    FieldConstraint, FieldRole, HandshakePairLearner, LearnerCtx, LearnerFinding, LearnerRegistry,
+    ProtocolLearner, UserAnnotations, synthesize_tx_spec,
 };
 pub use solver::{SolvedIntegrity, solve_integrity};

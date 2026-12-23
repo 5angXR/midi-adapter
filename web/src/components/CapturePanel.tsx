@@ -6,16 +6,22 @@ import type {
   CapturedLogEntry,
   CaptureFilterCfg,
   MidiPortListDto,
+  RecordModeWire,
   UsbpcapStateDto,
 } from "../types/protocol";
 import {
+  formatCaptureJsonChunks,
+  formatCaptureJsonlChunks,
+  formatCaptureTxtChunks,
+  parseCaptureImportText,
+} from "../utils/captureFormat";
+import {
   arrLen,
   bytesToHex,
-  downloadTextFile,
+  downloadTextChunks,
   errToText,
   readFileAsBytes,
   readFileAsText,
-  toJsonStr,
 } from "../utils/platform";
 import {
   ActionBtn,
@@ -25,16 +31,6 @@ import {
   SelectInput,
   TextInput,
 } from "./FormPrimitives";
-
-function formatCaptureText(entries: readonly CapturedLogEntry[]): string {
-  return entries
-    .map((entry, idx) => {
-      const prev = idx > 0 ? entries[idx - 1] : undefined;
-      const dt = prev === undefined ? 0 : Math.max(0, entry.ts_ms - prev.ts_ms);
-      return `#${entry.seq} +${dt}ms [${entry.src_label}] [${entry.dir}] (${arrLen(entry.bytes)}B): ${bytesToHex(new Uint8Array(entry.bytes))}`;
-    })
-    .join("\n");
-}
 
 function collectSources(entries: readonly CapturedLogEntry[]): readonly {
   label: string;
@@ -73,6 +69,8 @@ export function CapturePanel(props: {
   usbpcapState: UsbpcapStateDto | null;
   captureLog: readonly CapturedLogEntry[];
   filteredLog: readonly CapturedLogEntry[];
+  maxCaptureFrames: number;
+  onMaxCaptureFramesChange: (nextCap: number) => void;
   capturePhase: "idle" | "quiet" | "action";
   filterCfg: CaptureFilterCfg;
   onFilterChange: (next: CaptureFilterCfg) => void;
@@ -89,6 +87,8 @@ export function CapturePanel(props: {
     devAddr: number | null;
     recordPath: string | null;
     ignoreRealtime: boolean;
+    recordMode: RecordModeWire;
+    recordMaxMb: number;
   }) => void;
   onStopUsbpcap: () => void;
   onReplayWire: (bytes: Uint8Array) => void;
@@ -98,6 +98,8 @@ export function CapturePanel(props: {
   const [targetChoice, setTargetChoice] = useState<string>("auto");
   const [saveDisk, setSaveDisk] = useState<boolean>(true);
   const [recFile, setRecFile] = useState<string>("fw-capture.jsonl");
+  const [recMode, setRecMode] = useState<RecordModeWire>("auto_roll");
+  const [recMaxMbStr, setRecMaxMbStr] = useState<string>("512");
   const [logPage, setLogPage] = useState<number>(0);
   const [statusNote, setStatusNote] = useState<string>(
     "请先选择抓包方式: 偷听官方软件选 USB 旁路抓包, 直接连硬件选 WebMIDI, 或直接导入 .pcapng / .jsonl.",
@@ -144,6 +146,8 @@ export function CapturePanel(props: {
       devAddr,
       recordPath: saveDisk && recFile.trim() !== "" ? recFile.trim() : null,
       ignoreRealtime: props.filterCfg.hide_realtime,
+      recordMode: recMode,
+      recordMaxMb: Math.max(0, parseInt(recMaxMbStr, 10) || 0),
     });
     setStatusNote(
       devAddr !== null
@@ -181,58 +185,12 @@ export function CapturePanel(props: {
   const handleJsonlUpload = async (file: File): Promise<void> => {
     try {
       const text = await readFileAsText(file);
-      const lines = text
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line !== "");
-      const entries: CapturedLogEntry[] = [];
-      let seq = 1;
-      for (const line of lines) {
-        const row = JSON.parse(line) as {
-          seq?: number;
-          ts_us?: number;
-          ts_ms?: number;
-          bus?: number;
-          dev_addr?: number;
-          src_label?: string;
-          dir?: string;
-          bytes?: readonly number[];
-        };
-        if (Array.isArray(row.bytes)) {
-          const bus = typeof row.bus === "number" ? row.bus : 0;
-          const devAddr = typeof row.dev_addr === "number" ? row.dev_addr : 0;
-          const srcLabel =
-            typeof row.src_label === "string" && row.src_label !== ""
-              ? row.src_label
-              : devAddr > 0
-                ? `USB ${bus}:${devAddr}`
-                : "JSONL";
-          entries.push({
-            seq: typeof row.seq === "number" ? row.seq : seq,
-            ts_ms:
-              typeof row.ts_ms === "number"
-                ? row.ts_ms
-                : typeof row.ts_us === "number"
-                  ? Math.floor(row.ts_us / 1000)
-                  : 0,
-            bus,
-            dev_addr: devAddr,
-            src_label: srcLabel,
-            dir:
-              row.dir === "host_to_dev" || row.dir === "Host -> Dev"
-                ? "Host -> Dev"
-                : "Dev -> Host",
-            phase: "action",
-            bytes: row.bytes,
-          });
-          seq += 1;
-        }
-      }
+      const entries = parseCaptureImportText(text);
       props.onImportLog(entries, `已从 ${file.name} 导入 ${arrLen(entries)} 帧.`);
       setLogPage(0);
       setStatusNote(`已从 ${file.name} 导入 ${arrLen(entries)} 帧.`);
     } catch (err) {
-      setStatusNote(`JSONL 导入失败: ${errToText(err)}`);
+      setStatusNote(`抓包文件导入失败: ${errToText(err)}`);
     }
   };
 
@@ -317,11 +275,36 @@ export function CapturePanel(props: {
                   onValChange={setTargetChoice}
                 />
               </FieldBox>
-              <FieldBox label="同步落盘文件名 (.jsonl)" hint="上限 64MB, 覆盖常规 MCU 固件流程">
+              <FieldBox
+                label="同步落盘文件名 (.jsonl)"
+                hint="紧凑单行 hex 格式, 默认自动加时间戳防覆盖"
+              >
                 <TextInput
                   currVal={recFile}
                   placeholder="fw-capture.jsonl"
                   onValChange={setRecFile}
+                />
+              </FieldBox>
+              <FieldBox label="同名文件保护策略">
+                <SelectInput
+                  currVal={recMode}
+                  opts={[
+                    { val: "auto_roll", label: "自动新建时间戳文件 (防覆盖, 推荐)" },
+                    { val: "append", label: "追加写入同名文件 (Append)" },
+                    { val: "overwrite", label: "覆盖同名文件 (Overwrite)" },
+                  ]}
+                  onValChange={(val): void => setRecMode(val as RecordModeWire)}
+                />
+              </FieldBox>
+              <FieldBox label="单文件落盘上限">
+                <SelectInput
+                  currVal={recMaxMbStr}
+                  opts={[
+                    { val: "512", label: "512 MB (默认)" },
+                    { val: "2048", label: "2048 MB (2 GB)" },
+                    { val: "0", label: "不限大小 (Unlimited)" },
+                  ]}
+                  onValChange={setRecMaxMbStr}
                 />
               </FieldBox>
             </div>
@@ -390,7 +373,7 @@ export function CapturePanel(props: {
           />
           <FilePickBtn
             accept=".jsonl,.json"
-            label="导入 .jsonl"
+            label="导入 .jsonl / .json"
             onFile={(file): void => {
               void handleJsonlUpload(file);
             }}
@@ -525,22 +508,57 @@ export function CapturePanel(props: {
 
       <div className="card">
         <div className="card-head">
-          <h3>抓包记录表 (最多保留 65,536 帧)</h3>
+          <h3>
+            抓包记录表 (当前上限:{" "}
+            {props.maxCaptureFrames === 0 ? "不限" : `${props.maxCaptureFrames} 帧`}, 超限自动保留前
+            64 帧握手)
+          </h3>
           <div className="row-gap">
+            <div style={{ width: "160px" }}>
+              <SelectInput
+                currVal={`${props.maxCaptureFrames}`}
+                opts={[
+                  { val: "200000", label: "内存上限: 20 万帧" },
+                  { val: "500000", label: "内存上限: 50 万帧" },
+                  { val: "1000000", label: "内存上限: 100 万帧" },
+                  { val: "0", label: "内存上限: 不限" },
+                ]}
+                onValChange={(val): void => {
+                  props.onMaxCaptureFramesChange(Math.max(0, parseInt(val, 10) || 0));
+                }}
+              />
+            </div>
             <ActionBtn
-              className="btn btn-secondary btn-xs"
-              label="导出过滤后 TXT"
-              title="下载当前过滤后的帧日志"
+              className="btn btn-primary btn-xs"
+              label="导出过滤后 JSONL (推荐)"
+              title="每帧独立一行紧凑 hex JSON, 大文件不卡编辑器且可直接回导"
               onClick={(): void =>
-                downloadTextFile("midi-capture-filtered.txt", formatCaptureText(props.filteredLog))
+                downloadTextChunks(
+                  "midi-capture-filtered.jsonl",
+                  formatCaptureJsonlChunks(props.filteredLog),
+                )
               }
             />
             <ActionBtn
               className="btn btn-secondary btn-xs"
               label="导出过滤后 JSON"
-              title="下载当前过滤后的 JSON 日志"
+              title="标准多行 JSON (每帧一行, 含 hex 与 dt_ms, 编辑器友好)"
               onClick={(): void =>
-                downloadTextFile("midi-capture-filtered.json", toJsonStr(props.filteredLog))
+                downloadTextChunks(
+                  "midi-capture-filtered.json",
+                  formatCaptureJsonChunks(props.filteredLog),
+                )
+              }
+            />
+            <ActionBtn
+              className="btn btn-secondary btn-xs"
+              label="导出过滤后 TXT"
+              title="下载当前过滤后的可读文本日志"
+              onClick={(): void =>
+                downloadTextChunks(
+                  "midi-capture-filtered.txt",
+                  formatCaptureTxtChunks(props.filteredLog),
+                )
               }
             />
             <ActionBtn

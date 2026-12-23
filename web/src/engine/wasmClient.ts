@@ -293,6 +293,17 @@ export class WasmClient {
     });
   }
 
+  public inspectFrames(
+    frames: readonly DirectedFrameDto[],
+    annotations: UserAnnotations,
+  ): WasmResp {
+    return this.execRaw({
+      op: "inspect_frames",
+      frames,
+      annotations,
+    });
+  }
+
   public synthesizeTxSpec(args: {
     existingToml: string | null;
     devId: string;

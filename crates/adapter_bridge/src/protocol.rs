@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::BridgeError;
 use crate::mitm::{MidiPortList, PortConnectCfg};
 use crate::pcap_pipe::{UsbpcapDev, UsbpcapIf};
+use crate::recorder::RecordMode;
 
 /// Binary WebSocket header length: `[dir: u8, cable: u8, bus_be: u16, dev_addr_be: u16, ts_us_be: u64]`.
 pub const BIN_WS_HDR_LEN: usize = 14;
@@ -121,6 +122,10 @@ pub enum ClientCmd {
         dev_addr: Option<u16>,
         record_path: Option<StrBuf>,
         ignore_realtime: bool,
+        #[serde(default)]
+        record_mode: RecordMode,
+        #[serde(default)]
+        record_max_mb: Option<u64>,
     },
     StopUsbpcap,
     LoadSpec {

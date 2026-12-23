@@ -7,11 +7,12 @@ use adapter_core::{
     plan_transaction, verify_dry_run, write_bits,
 };
 use adapter_infer::{
-    ColRole, DirectedFrame, FieldAnnotation, FieldRole, InferredParam, LearnerCtx, LearnerFinding,
-    LearnerRegistry, MergeParamArgs, ProtocolLearner, SynthSpecArgs, TimestampedFrame,
-    UserAnnotations, build_midpoint_replay, cluster_active_frames, infer_monotonic_sweep,
-    infer_snapshot_diff, infer_switch_toggle, learn_quiet_mask, merge_learned_param,
-    profile_cluster, solve_integrity, synthesize_midispec, synthesize_tx_spec,
+    AnnotationScope, ColRole, DirectedFrame, FieldAnnotation, FieldCodec, FieldConstraint,
+    FieldRole, InferredParam, LearnerCtx, LearnerFinding, LearnerRegistry, MergeParamArgs,
+    ProtocolLearner, SuggestionLayer, SynthSpecArgs, TimestampedFrame, UserAnnotations,
+    build_midpoint_replay, cluster_active_frames, infer_monotonic_sweep, infer_snapshot_diff,
+    infer_switch_toggle, inspect_frames, learn_quiet_mask, merge_learned_param, profile_cluster,
+    solve_integrity, synthesize_midispec, synthesize_tx_spec,
 };
 
 struct XorShift64 {
@@ -701,36 +702,11 @@ fn registry_learns_annotated_firmware_update_transaction_and_replays_exact_bytes
 
     let ann = UserAnnotations {
         fields: vec![
-            FieldAnnotation {
-                start_col: 1,
-                end_col: 8,
-                role: FieldRole::Header,
-                label: StrBuf::from("VE Header"),
-            },
-            FieldAnnotation {
-                start_col: 8,
-                end_col: 9,
-                role: FieldRole::Opcode,
-                label: StrBuf::from("Opcode"),
-            },
-            FieldAnnotation {
-                start_col: 9,
-                end_col: 10,
-                role: FieldRole::SeqCtr,
-                label: StrBuf::from("Chunk Seq"),
-            },
-            FieldAnnotation {
-                start_col: 10,
-                end_col: 12,
-                role: FieldRole::Address,
-                label: StrBuf::from("Offset"),
-            },
-            FieldAnnotation {
-                start_col: 12,
-                end_col: 16,
-                role: FieldRole::Payload,
-                label: StrBuf::from("Firmware Data"),
-            },
+            FieldAnnotation::simple(1, 8, FieldRole::Header, "VE Header"),
+            FieldAnnotation::simple(8, 9, FieldRole::Opcode, "Opcode"),
+            FieldAnnotation::simple(9, 10, FieldRole::SeqCtr, "Chunk Seq"),
+            FieldAnnotation::simple(10, 12, FieldRole::Address, "Offset"),
+            FieldAnnotation::simple(12, 16, FieldRole::Payload, "Firmware Data"),
         ],
     };
 
@@ -768,5 +744,250 @@ fn registry_learns_annotated_firmware_update_transaction_and_replays_exact_bytes
         "dry-run diff: {}",
         diff.detail
     );
+    assert_eq!(diff.matched_cnt, recorded_host.len());
+}
+
+#[test]
+fn assist_auto_suggests_header_ascii_opcode_and_echo_on_two_voclas_frames() {
+    let hs_req = vec![
+        0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x11, 0x00, 0x00, 0x38, 0x00, 0x0E, 0x02,
+        0xF7,
+    ];
+    let hs_rep = vec![
+        0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x12, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0xF7,
+    ];
+    let frames = vec![
+        DirectedFrame {
+            seq: 1,
+            ts_ms: 100,
+            dir: UsbDir::HostToDev,
+            bytes: hs_req.clone(),
+        },
+        DirectedFrame {
+            seq: 2,
+            ts_ms: 101,
+            dir: UsbDir::DevToHost,
+            bytes: hs_rep,
+        },
+    ];
+    let report = inspect_frames(&frames, &UserAnnotations::default());
+    assert_eq!(report.shared_prefix_len, 8);
+    assert_eq!(report.opcode_col, Some(8));
+    assert_eq!(report.families.len(), 2);
+    assert!(
+        report
+            .families
+            .iter()
+            .all(|fam| fam.paired_family_id.is_some())
+    );
+    assert!(report.suggestions.iter().any(|s| {
+        s.layer == SuggestionLayer::Primary
+            && s.annotation.role == FieldRole::Header
+            && s.annotation.start_col == 1
+            && s.annotation.end_col == 8
+    }));
+    assert!(report.suggestions.iter().any(|s| {
+        s.layer == SuggestionLayer::Detail
+            && s.annotation.role == FieldRole::ModelId
+            && s.annotation.start_col == 4
+            && s.annotation.end_col == 6
+            && s.annotation.codec == FieldCodec::Ascii
+    }));
+    assert!(report.suggestions.iter().any(|s| {
+        s.layer == SuggestionLayer::Primary
+            && s.annotation.role == FieldRole::Opcode
+            && s.annotation.start_col == 8
+            && s.annotation.end_col == 9
+    }));
+    assert!(report.suggestions.iter().any(|s| {
+        s.layer == SuggestionLayer::Primary
+            && s.annotation.role == FieldRole::Address
+            && s.annotation.start_col == 9
+            && s.annotation.end_col == 13
+            && s.annotation.scope.dir == Some(UsbDir::DevToHost)
+            && s.annotation.constraint == FieldConstraint::EchoReq
+    }));
+
+    let primary_ann = UserAnnotations {
+        fields: report
+            .suggestions
+            .iter()
+            .filter(|s| s.layer == SuggestionLayer::Primary)
+            .map(|s| s.annotation.clone())
+            .collect(),
+    };
+    let registry = LearnerRegistry::with_defaults();
+    let findings = registry.run_all(&LearnerCtx {
+        frames: &frames,
+        annotations: &primary_ann,
+    });
+    assert_eq!(findings.len(), 1);
+    let adapter_core::TxStepSpec::SendAndExpect { expect_mask, .. } = &findings[0].steps[0] else {
+        panic!("expected SendAndExpect");
+    };
+    assert_eq!(
+        expect_mask.as_deref(),
+        Some("F0 21 25 7F 56 45 01 2C 12 00 00 38 00 ?? ?? ?? ?? F7")
+    );
+}
+
+#[test]
+fn scoped_annotations_and_midi_u7_address_replay_exact_firmware_stream() {
+    let mut frames = Vec::new();
+    let mut recorded_host = Vec::new();
+    let mut seq = 1u64;
+
+    let hs_req = vec![
+        0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x11, 0x00, 0x00, 0x38, 0x00, 0x0E, 0x02,
+        0xF7,
+    ];
+    let hs_rep = vec![
+        0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x12, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0xF7,
+    ];
+    recorded_host.push(hs_req.clone());
+    frames.push(DirectedFrame {
+        seq,
+        ts_ms: 100,
+        dir: UsbDir::HostToDev,
+        bytes: hs_req,
+    });
+    seq += 1;
+    frames.push(DirectedFrame {
+        seq,
+        ts_ms: 101,
+        dir: UsbDir::DevToHost,
+        bytes: hs_rep,
+    });
+    seq += 1;
+
+    // 4 chunks x 64B payload with 14-bit MidiU7Be address stride +64 (00 00 -> 00 40 -> 01 00 -> 01 40).
+    let fw_bytes: Vec<u8> = (0usize..256).map(|i| (i * 3) as u8 & 0x7F).collect();
+    for (idx, chunk) in fw_bytes.chunks(64).enumerate() {
+        let addr = (idx * 64) as u16;
+        let addr_hi = ((addr >> 7) & 0x7F) as u8;
+        let addr_lo = (addr & 0x7F) as u8;
+        let mut frame = vec![
+            0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x20, idx as u8, addr_hi, addr_lo,
+        ];
+        frame.extend_from_slice(chunk);
+        frame.push(0xF7);
+        recorded_host.push(frame.clone());
+        frames.push(DirectedFrame {
+            seq,
+            ts_ms: 200 + (idx as u64) * 10,
+            dir: UsbDir::HostToDev,
+            bytes: frame,
+        });
+        seq += 1;
+        // ACK includes a varying status byte at col 10 marked WildcardAny.
+        frames.push(DirectedFrame {
+            seq,
+            ts_ms: 202 + (idx as u64) * 10,
+            dir: UsbDir::DevToHost,
+            bytes: vec![
+                0xF0,
+                0x21,
+                0x25,
+                0x7F,
+                0x56,
+                0x45,
+                0x01,
+                0x2C,
+                0x21,
+                idx as u8,
+                (0x10 + idx) as u8,
+                0xF7,
+            ],
+        });
+        seq += 1;
+    }
+
+    let fin_req = vec![
+        0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x2F, 0x01, 0xF7,
+    ];
+    recorded_host.push(fin_req.clone());
+    frames.push(DirectedFrame {
+        seq,
+        ts_ms: 300,
+        dir: UsbDir::HostToDev,
+        bytes: fin_req,
+    });
+
+    let scope_data = AnnotationScope {
+        dir: Some(UsbDir::HostToDev),
+        exact_len: Some(77),
+        match_col: Some(8),
+        match_bytes: vec![0x20],
+    };
+    let scope_ack = AnnotationScope {
+        dir: Some(UsbDir::DevToHost),
+        exact_len: Some(12),
+        match_col: Some(8),
+        match_bytes: vec![0x21],
+    };
+    let mut seq_ann = FieldAnnotation::simple(9, 10, FieldRole::SeqCtr, "Seq");
+    seq_ann.codec = FieldCodec::MidiU7Be;
+    seq_ann.scope = scope_data.clone();
+    let mut addr_ann = FieldAnnotation::simple(10, 12, FieldRole::Address, "Offset");
+    addr_ann.codec = FieldCodec::MidiU7Be;
+    addr_ann.constraint = FieldConstraint::Increment {
+        stride: 64,
+        modulo: 0,
+    };
+    addr_ann.scope = scope_data.clone();
+    let mut pay_ann = FieldAnnotation::simple(12, 76, FieldRole::Payload, "FW Data");
+    pay_ann.scope = scope_data;
+    let mut ack_wild = FieldAnnotation::simple(10, 11, FieldRole::StatusAck, "Jitter");
+    ack_wild.constraint = FieldConstraint::WildcardAny;
+    ack_wild.scope = scope_ack;
+
+    let ann = UserAnnotations {
+        fields: vec![
+            FieldAnnotation::simple(1, 8, FieldRole::Header, "VE Header"),
+            FieldAnnotation::simple(8, 9, FieldRole::Opcode, "Opcode"),
+            seq_ann,
+            addr_ann,
+            pay_ann,
+            ack_wild,
+        ],
+    };
+    let findings = LearnerRegistry::with_defaults().run_all(&LearnerCtx {
+        frames: &frames,
+        annotations: &ann,
+    });
+    let chunk_finding = findings
+        .iter()
+        .find(|f| f.kind == "chunk_stream")
+        .expect("chunk stream finding");
+    let adapter_core::TxStepSpec::ChunkedTransfer {
+        addr_codec,
+        addr_stride,
+        ack_mask,
+        ..
+    } = &chunk_finding.steps[0]
+    else {
+        panic!("expected ChunkedTransfer");
+    };
+    assert_eq!(*addr_codec, adapter_core::WireIntCodec::MidiU7Be);
+    assert_eq!(*addr_stride, 64);
+    assert_eq!(
+        ack_mask.as_deref(),
+        Some("F0 21 25 7F 56 45 01 2C 21 $seq ?? F7")
+    );
+
+    let spec = synthesize_tx_spec(
+        None,
+        "ve-fw-u7",
+        "VE FW U7",
+        "fw_update",
+        "Firmware Update",
+        &findings,
+    )
+    .unwrap();
+    let planned = plan_transaction(&spec, "fw_update", &fw_bytes, &NoopPluginHost).unwrap();
+    let diff = verify_dry_run(&planned, &recorded_host);
+    assert_eq!(diff.first_mismatch_idx, None, "diff: {}", diff.detail);
     assert_eq!(diff.matched_cnt, recorded_host.len());
 }

@@ -10,7 +10,8 @@ pub mod ws_server;
 pub use error::BridgeError;
 pub use http_static::start_static_web_server;
 pub use mitm::{
-    LoopbackMitmBackend, MidiPortBackend, MidiPortList, MidirBackend, PortConnectCfg, TapEvt,
+    LoopbackMitmBackend, MidiPortBackend, MidiPortList, MidirBackend, PortConnectCfg, TAP_CHAN_CAP,
+    TapEvt,
 };
 pub use pcap_pipe::{
     UsbpcapDev, UsbpcapIf, build_usbpcap_args, build_usbpcap_args_filtered, find_usbpcap_cmd,
@@ -23,8 +24,8 @@ pub use protocol::{
     ClientCmd, ServerEvt, UsbpcapStateEvt, WireDir, decode_bin_ws_frame, encode_bin_ws_frame,
 };
 pub use recorder::{
-    DEFAULT_RECORD_MAX_BYTES, RecordFilter, RecordStats, record_tap_jsonl,
-    record_tap_jsonl_filtered,
+    DEFAULT_RECORD_MAX_BYTES, PreparedRecordTarget, RecordFilter, RecordMode, RecordStats,
+    prepare_record_target, record_tap_jsonl, record_tap_jsonl_filtered, record_tap_prepared,
 };
 pub use wasm_host::WasmiPluginHost;
 pub use ws_server::{BridgeCfg, BridgeHandle, start_bridge_server};

@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::Path;
 use std::string::String as StrBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +20,9 @@ use crate::error::BridgeError;
 use crate::mitm::{MidiPortBackend, TapEvt, now_us};
 use crate::pcap_pipe::{list_usbpcap_devs, start_usbpcap_capture_filtered};
 use crate::protocol::{ClientCmd, ServerEvt, UsbpcapStateEvt, WireDir, encode_bin_ws_frame};
-use crate::recorder::{DEFAULT_RECORD_MAX_BYTES, RecordFilter, record_tap_jsonl_filtered};
+use crate::recorder::{
+    DEFAULT_RECORD_MAX_BYTES, RecordFilter, RecordMode, prepare_record_target, record_tap_prepared,
+};
 use crate::wasm_host::WasmiPluginHost;
 
 /// Security and network configuration for the local WebSocket bridge daemon.
@@ -370,15 +372,19 @@ async fn dispatch_cmd(
             dev_addr,
             record_path,
             ignore_realtime,
+            record_mode,
+            record_max_mb,
         } => {
-            handle_start_usbpcap(
+            handle_start_usbpcap(StartUsbpcapArgs {
                 backend,
                 cap_mgr,
-                &hub,
+                hub: &hub,
                 dev_addr,
                 record_path,
                 ignore_realtime,
-            )
+                record_mode,
+                record_max_mb,
+            })
             .await
         }
         ClientCmd::StopUsbpcap => {
@@ -446,21 +452,25 @@ async fn dispatch_cmd(
     }
 }
 
-async fn handle_start_usbpcap(
-    backend: &Arc<dyn MidiPortBackend>,
-    cap_mgr: &Arc<Mutex<LiveCaptureState>>,
-    hub: &str,
+struct StartUsbpcapArgs<'a> {
+    backend: &'a Arc<dyn MidiPortBackend>,
+    cap_mgr: &'a Arc<Mutex<LiveCaptureState>>,
+    hub: &'a str,
     dev_addr: Option<u16>,
     record_path: Option<StrBuf>,
     ignore_realtime: bool,
-) -> ServerEvt {
+    record_mode: RecordMode,
+    record_max_mb: Option<u64>,
+}
+
+async fn handle_start_usbpcap(args: StartUsbpcapArgs<'_>) -> ServerEvt {
     let (stop_tx, stop_rx) = watch::channel(false);
     let rec_cnt = Arc::new(AtomicU64::new(0));
     let start_res = start_usbpcap_capture_filtered(
-        hub,
-        dev_addr,
-        ignore_realtime,
-        Arc::clone(backend),
+        args.hub,
+        args.dev_addr,
+        args.ignore_realtime,
+        Arc::clone(args.backend),
         stop_rx.clone(),
     );
     let (_exe, hubs) = match start_res {
@@ -468,38 +478,60 @@ async fn handle_start_usbpcap(
         Err(err) => return err_evt(format!("{err}")),
     };
 
-    let clean_rec = record_path
+    let max_bytes = match args.record_max_mb {
+        Some(0) => 0,
+        Some(mb) => mb.saturating_mul(1024 * 1024),
+        None => DEFAULT_RECORD_MAX_BYTES,
+    };
+    let clean_rec = args
+        .record_path
         .map(|s| StrBuf::from(s.trim()))
         .filter(|s| !s.is_empty());
-    if let Some(ref path_str) = clean_rec {
-        let task = tokio::spawn(record_tap_jsonl_filtered(
-            PathBuf::from(path_str),
-            DEFAULT_RECORD_MAX_BYTES,
+    let actual_rec_path = if let Some(ref path_str) = clean_rec {
+        let target = match prepare_record_target(Path::new(path_str), args.record_mode).await {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = stop_tx.send(true);
+                return err_evt(format!("failed to open capture file: {err}"));
+            }
+        };
+        let actual_display = format!("{}", target.actual_path.display());
+        rec_cnt.store(target.init_seq, Ordering::Relaxed);
+        let task = tokio::spawn(record_tap_prepared(
+            target,
+            max_bytes,
             RecordFilter {
                 bus: None,
-                dev_addr,
-                ignore_realtime,
+                dev_addr: args.dev_addr,
+                ignore_realtime: args.ignore_realtime,
             },
             Arc::clone(&rec_cnt),
-            Arc::clone(backend),
+            Arc::clone(args.backend),
             stop_rx,
         ));
         drop(task);
-    }
+        Some(actual_display)
+    } else {
+        None
+    };
 
-    let desc = match dev_addr {
+    let desc = match args.dev_addr {
         Some(addr) => format!("capturing {} [dev #{}]", hubs.join(", "), addr),
         None => format!("capturing {} (all devs)", hubs.join(", ")),
     };
     {
-        let mut guard = cap_mgr.lock().await;
+        let mut guard = args.cap_mgr.lock().await;
         guard.stop_active();
         guard.stop_tx = Some(stop_tx);
         guard.active_desc = desc.clone();
-        guard.record_path = clean_rec;
+        guard.record_path = actual_rec_path.clone();
         guard.recorded_cnt = rec_cnt;
     }
-    build_usbpcap_state(cap_mgr, format!("Started: {desc}")).await
+    let note = match actual_rec_path {
+        Some(ref path) => format!("Started: {desc} -> {path}"),
+        None => format!("Started: {desc}"),
+    };
+    build_usbpcap_state(args.cap_mgr, note).await
 }
 
 async fn build_usbpcap_state(cap_mgr: &Arc<Mutex<LiveCaptureState>>, note: StrBuf) -> ServerEvt {

@@ -277,6 +277,61 @@ export async function writeBleMidiChar(chr: BleGattChar, pkt: Uint8Array): Promi
 }
 
 const STORAGE_KEY = "midi_adapter_saved_specs_v1";
+const STORAGE_ANN_KEY = "midi_adapter_ann_presets_v1";
+
+function loadTextMap(key: string): Record<string, string> {
+  if (typeof window === "undefined") {
+    return {};
+  }
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw === null || raw === "") {
+      return {};
+    }
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return {};
+    }
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "string") {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch (err) {
+    console.error("Failed to read storage map:", err);
+    return {};
+  }
+}
+
+function saveTextMap(key: string, map: Record<string, string>): void {
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(key, toJsonStr(map));
+    } catch (err) {
+      console.error("Failed to persist storage map:", err);
+    }
+  }
+}
+
+export function loadAnnPresets(): Record<string, string> {
+  return loadTextMap(STORAGE_ANN_KEY);
+}
+
+export function saveAnnPreset(presetName: string, jsonText: string): Record<string, string> {
+  const curr = loadTextMap(STORAGE_ANN_KEY);
+  curr[presetName] = jsonText;
+  saveTextMap(STORAGE_ANN_KEY, curr);
+  return curr;
+}
+
+export function deleteAnnPreset(presetName: string): Record<string, string> {
+  const curr = loadTextMap(STORAGE_ANN_KEY);
+  delete curr[presetName];
+  saveTextMap(STORAGE_ANN_KEY, curr);
+  return curr;
+}
 
 export function readUrlParam(key: string): string {
   if (typeof window === "undefined") {
@@ -348,8 +403,27 @@ export function bindMidiStateChange(access: MIDIAccess, onChange: () => void): v
   };
 }
 
+export function bindWindowMouseUp(onUp: () => void): () => void {
+  // ast-grep-ignore: typescript-naming-event
+  window.addEventListener("mouseup", onUp);
+  return (): void => {
+    // ast-grep-ignore: typescript-naming-event
+    window.removeEventListener("mouseup", onUp);
+  };
+}
+
 export function downloadTextFile(fileName: string, text: string): void {
   const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = fileName;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
+
+export function downloadTextChunks(fileName: string, chunks: readonly string[]): void {
+  const blob = new Blob([...chunks], { type: "text/plain;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;

@@ -1,4 +1,10 @@
-import type { BinWsEvt, BridgeServerEvt, PortConnectCfg, WireDir } from "../types/protocol";
+import type {
+  BinWsEvt,
+  BridgeServerEvt,
+  PortConnectCfg,
+  RecordModeWire,
+  WireDir,
+} from "../types/protocol";
 import { attachWsHandlers, bytesToHex, toJsonStr, u8Len } from "../utils/platform";
 
 const BIN_HDR_LEN = 14;
@@ -104,6 +110,8 @@ export class BridgeWsClient {
     devAddr: number | null;
     recordPath: string | null;
     ignoreRealtime: boolean;
+    recordMode: RecordModeWire;
+    recordMaxMb: number;
   }): void {
     this.sendCmd({
       type: "start_usbpcap",
@@ -111,6 +119,8 @@ export class BridgeWsClient {
       dev_addr: args.devAddr,
       record_path: args.recordPath,
       ignore_realtime: args.ignoreRealtime,
+      record_mode: args.recordMode,
+      record_max_mb: args.recordMaxMb,
     });
   }
 

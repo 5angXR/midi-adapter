@@ -10,6 +10,9 @@ use tokio::sync::{broadcast, mpsc};
 use crate::error::BridgeError;
 use crate::protocol::WireDir;
 
+/// Broadcast tap channel slot capacity covering high-throughput firmware bursts.
+pub const TAP_CHAN_CAP: usize = 65_536;
+
 /// Captured directional MIDI traffic tapped by a MITM or hardware backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TapEvt {
@@ -64,7 +67,7 @@ pub struct LoopbackMitmBackend {
 impl LoopbackMitmBackend {
     /// Creates a new loopback MITM proxy backend.
     pub fn new() -> Self {
-        let (tap_tx, _) = broadcast::channel(16_384);
+        let (tap_tx, _) = broadcast::channel(TAP_CHAN_CAP);
         let (dev_tx, dev_rx) = mpsc::unbounded_channel();
         let (host_tx, host_rx) = mpsc::unbounded_channel();
         Self {
@@ -196,7 +199,7 @@ pub struct MidirBackend {
 impl MidirBackend {
     /// Creates an unconnected `midir` backend ready for port enumeration or live wiring.
     pub fn new() -> Self {
-        let (tap_tx, _) = broadcast::channel(16_384);
+        let (tap_tx, _) = broadcast::channel(TAP_CHAN_CAP);
         Self {
             tap_tx,
             dev_in: Mutex::new(None),

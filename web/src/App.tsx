@@ -40,7 +40,24 @@ import {
   writeRef,
 } from "./utils/platform";
 
-const APP_VER = "0.3.0";
+const APP_VER = "0.3.1";
+const DEFAULT_MAX_CAPTURE_FRAMES = 500_000;
+const PRESERVE_HEAD_FRAMES = 64;
+
+function trimCaptureKeepingHead(
+  items: readonly CapturedLogEntry[],
+  maxFrames: number,
+): readonly CapturedLogEntry[] {
+  if (maxFrames <= 0 || arrLen(items) <= maxFrames) {
+    return items;
+  }
+  const headCnt = Math.min(PRESERVE_HEAD_FRAMES, maxFrames);
+  const tailCnt = maxFrames - headCnt;
+  if (tailCnt <= 0) {
+    return items.slice(0, headCnt);
+  }
+  return [...items.slice(0, headCnt), ...items.slice(arrLen(items) - tailCnt)];
+}
 
 function matchesPrefix(bytes: readonly number[], prefixHex: string): boolean {
   const clean = prefixHex.trim();
@@ -79,6 +96,7 @@ export function App(): ReactElement {
   const [tomlDraft, setTomlDraft] = useState<string>("");
 
   const [captureLog, setCaptureLog] = useState<readonly CapturedLogEntry[]>([]);
+  const [maxCaptureFrames, setMaxCaptureFrames] = useState<number>(DEFAULT_MAX_CAPTURE_FRAMES);
   const [capturePhase, setCapturePhase] = useState<"idle" | "quiet" | "action">("idle");
   const [filterCfg, setFilterCfg] = useState<CaptureFilterCfg>({
     src_label: "",
@@ -114,6 +132,9 @@ export function App(): ReactElement {
   const bridgeRef = useRef<BridgeWsClient>(new BridgeWsClient());
   const phaseRef = useRef<"idle" | "quiet" | "action">("idle");
   const seqRef = useRef<number>(0);
+  const maxFramesRef = useRef<number>(DEFAULT_MAX_CAPTURE_FRAMES);
+  const pendingCaptureRef = useRef<CapturedLogEntry[]>([]);
+  const flushTimerRef = useRef<number | null>(null);
   const wasmRef = useRef<WasmClient | null>(null);
   const boundIdsRef = useRef<{ devId: string; ctrlId: string }>({
     devId: "",
@@ -123,6 +144,10 @@ export function App(): ReactElement {
   useEffect((): void => {
     writeRef(phaseRef, capturePhase);
   }, [capturePhase]);
+
+  useEffect((): void => {
+    writeRef(maxFramesRef, maxCaptureFrames);
+  }, [maxCaptureFrames]);
 
   useEffect((): void => {
     writeRef(wasmRef, wasm);
@@ -157,6 +182,26 @@ export function App(): ReactElement {
     [sendWireFrame],
   );
 
+  const flushPendingCapture = useCallback((): void => {
+    const queued = readRef(pendingCaptureRef);
+    if (arrLen(queued) === 0) {
+      return;
+    }
+    writeRef(pendingCaptureRef, []);
+    const cap = readRef(maxFramesRef);
+    setCaptureLog((prev) => trimCaptureKeepingHead([...prev, ...queued], cap));
+  }, []);
+
+  useEffect((): (() => void) => {
+    return (): void => {
+      const timerId = readRef(flushTimerRef);
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        writeRef(flushTimerRef, null);
+      }
+    };
+  }, []);
+
   const recordInboundBytes = useCallback(
     (
       bytes: Uint8Array,
@@ -181,7 +226,14 @@ export function App(): ReactElement {
           phase,
           bytes: arr,
         };
-        setCaptureLog((prev) => [...prev.slice(-65535), entry]);
+        readRef(pendingCaptureRef).push(entry);
+        if (readRef(flushTimerRef) === null) {
+          const timerId = window.setTimeout((): void => {
+            writeRef(flushTimerRef, null);
+            flushPendingCapture();
+          }, 40);
+          writeRef(flushTimerRef, timerId);
+        }
       }
       const client = readRef(wasmRef);
       if (client !== null) {
@@ -203,7 +255,7 @@ export function App(): ReactElement {
         }
       }
     },
-    [handleTxResp],
+    [handleTxResp, flushPendingCapture],
   );
 
   const connectBridge = useCallback(
@@ -758,21 +810,35 @@ export function App(): ReactElement {
             usbpcapState={usbpcapState}
             captureLog={captureLog}
             filteredLog={filteredCaptureLog}
+            maxCaptureFrames={maxCaptureFrames}
+            onMaxCaptureFramesChange={(nextCap): void => {
+              setMaxCaptureFrames(nextCap);
+              setCaptureLog((prev) => trimCaptureKeepingHead(prev, nextCap));
+            }}
             capturePhase={capturePhase}
             filterCfg={filterCfg}
             onFilterChange={setFilterCfg}
             onStartQuiet={handleStartQuiet}
-            onToggleAction={(): void =>
-              setCapturePhase((prev) => (prev === "action" ? "idle" : "action"))
-            }
+            onToggleAction={(): void => {
+              flushPendingCapture();
+              setCapturePhase((prev) => (prev === "action" ? "idle" : "action"));
+            }}
             onClearCapture={(): void => {
+              writeRef(pendingCaptureRef, []);
               setCaptureLog([]);
               writeRef(seqRef, 0);
               setCapturePhase("idle");
             }}
             onImportLog={(entries): void => {
-              setCaptureLog(entries.slice(-65536));
-              writeRef(seqRef, arrLen(entries));
+              writeRef(pendingCaptureRef, []);
+              const needed = arrLen(entries);
+              if (maxCaptureFrames > 0 && needed > maxCaptureFrames) {
+                setMaxCaptureFrames(0);
+                setCaptureLog(entries);
+              } else {
+                setCaptureLog(trimCaptureKeepingHead(entries, maxCaptureFrames));
+              }
+              writeRef(seqRef, needed);
               setCapturePhase("idle");
             }}
             onConnectWebMidi={(): void => void handleConnectWebMidi()}
@@ -784,6 +850,7 @@ export function App(): ReactElement {
               readRef(bridgeRef).startUsbpcap(args);
             }}
             onStopUsbpcap={(): void => {
+              flushPendingCapture();
               readRef(bridgeRef).stopUsbpcap();
               setCapturePhase("idle");
             }}

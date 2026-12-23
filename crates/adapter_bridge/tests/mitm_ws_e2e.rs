@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use adapter_bridge::{
     BridgeCfg, BridgeError, ClientCmd, LoopbackMitmBackend, MidiPortBackend, PortConnectCfg,
-    ServerEvt, TapEvt, UsbpcapDev, UsbpcapIf, WasmiPluginHost, WireDir, build_usbpcap_args,
-    build_usbpcap_args_filtered, decode_bin_ws_frame, encode_bin_ws_frame, find_usbpcap_in_dirs,
-    normalize_usbpcap_target, parse_usbpcap_extcap_devs, parse_usbpcap_interfaces,
-    pump_pcap_stream, record_tap_jsonl, start_bridge_server, start_static_web_server,
+    RecordFilter, RecordMode, ServerEvt, TapEvt, UsbpcapDev, UsbpcapIf, WasmiPluginHost, WireDir,
+    build_usbpcap_args, build_usbpcap_args_filtered, decode_bin_ws_frame, encode_bin_ws_frame,
+    find_usbpcap_in_dirs, normalize_usbpcap_target, parse_usbpcap_extcap_devs,
+    parse_usbpcap_interfaces, prepare_record_target, pump_pcap_stream, record_tap_jsonl,
+    record_tap_prepared, start_bridge_server, start_static_web_server,
 };
 use adapter_core::PluginHost;
 use futures_util::{SinkExt, StreamExt};
@@ -522,4 +523,129 @@ async fn bounded_jsonl_recorder_captures_and_enforces_size_cap() {
     let text = StrBuf::from_utf8_lossy(&raw_rec);
     assert!(text.contains("F0 21 25 7F 00 F7"));
     let _ = std::fs::remove_file(&rec_path);
+}
+
+#[tokio::test]
+async fn recorder_autoroll_avoids_overwrite_and_append_keeps_history() {
+    let backend = Arc::new(LoopbackMitmBackend::new());
+    let backend_dyn: Arc<dyn MidiPortBackend> = backend.clone();
+    let base_dir = std::env::temp_dir().join(format!("midi_adapter_roll_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).unwrap();
+    let orig_path = base_dir.join("fw-capture.jsonl");
+
+    // First capture creates fw-capture.jsonl with 1 record.
+    let (tx1, rx1) = tokio::sync::watch::channel(false);
+    let cnt1 = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let t1 = prepare_record_target(&orig_path, RecordMode::AutoRoll)
+        .await
+        .unwrap();
+    assert_eq!(t1.actual_path, orig_path);
+    let task1 = tokio::spawn(record_tap_prepared(
+        t1,
+        0,
+        RecordFilter {
+            bus: None,
+            dev_addr: None,
+            ignore_realtime: false,
+        },
+        cnt1,
+        Arc::clone(&backend_dyn),
+        rx1,
+    ));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    backend.emit_tap(TapEvt {
+        dir: WireDir::HostToDev,
+        cable: 0,
+        bus: 1,
+        dev_addr: 2,
+        ts_us: 1000,
+        bytes: vec![0xF0, 0x21, 0x01, 0xF7],
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _ = tx1.send(true);
+    let s1 = task1.await.unwrap().unwrap();
+    assert_eq!(s1.frames_written, 1);
+
+    // Second AutoRoll capture targets the same name but MUST NOT overwrite orig_path.
+    let (tx2, rx2) = tokio::sync::watch::channel(false);
+    let cnt2 = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let t2 = prepare_record_target(&orig_path, RecordMode::AutoRoll)
+        .await
+        .unwrap();
+    assert_ne!(t2.actual_path, orig_path);
+    let rolled_path = t2.actual_path.clone();
+    let task2 = tokio::spawn(record_tap_prepared(
+        t2,
+        0,
+        RecordFilter {
+            bus: None,
+            dev_addr: None,
+            ignore_realtime: false,
+        },
+        cnt2,
+        Arc::clone(&backend_dyn),
+        rx2,
+    ));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    backend.emit_tap(TapEvt {
+        dir: WireDir::DevToHost,
+        cable: 0,
+        bus: 1,
+        dev_addr: 2,
+        ts_us: 2000,
+        bytes: vec![0xF0, 0x21, 0x02, 0xF7],
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _ = tx2.send(true);
+    let s2 = task2.await.unwrap().unwrap();
+    assert_eq!(s2.frames_written, 1);
+
+    let orig_after_roll = StrBuf::from_utf8_lossy(&std::fs::read(&orig_path).unwrap()).into_owned();
+    let rolled_text = StrBuf::from_utf8_lossy(&std::fs::read(&rolled_path).unwrap()).into_owned();
+    assert!(orig_after_roll.contains("F0 21 01 F7"));
+    assert!(!orig_after_roll.contains("F0 21 02 F7"));
+    assert!(rolled_text.contains("F0 21 02 F7"));
+
+    // Append mode preserves original line and continues seq from 2.
+    let (tx3, rx3) = tokio::sync::watch::channel(false);
+    let cnt3 = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let t3 = prepare_record_target(&orig_path, RecordMode::Append)
+        .await
+        .unwrap();
+    assert_eq!(t3.init_seq, 1);
+    let task3 = tokio::spawn(record_tap_prepared(
+        t3,
+        0,
+        RecordFilter {
+            bus: None,
+            dev_addr: None,
+            ignore_realtime: false,
+        },
+        cnt3,
+        Arc::clone(&backend_dyn),
+        rx3,
+    ));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    backend.emit_tap(TapEvt {
+        dir: WireDir::HostToDev,
+        cable: 0,
+        bus: 1,
+        dev_addr: 2,
+        ts_us: 3000,
+        bytes: vec![0xF0, 0x21, 0x03, 0xF7],
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _ = tx3.send(true);
+    let s3 = task3.await.unwrap().unwrap();
+    assert_eq!(s3.frames_written, 1);
+
+    let appended = StrBuf::from_utf8_lossy(&std::fs::read(&orig_path).unwrap()).into_owned();
+    let lines: Vec<&str> = appended.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains("F0 21 01 F7"));
+    assert!(lines[1].contains("\"seq\":2"));
+    assert!(lines[1].contains("F0 21 03 F7"));
+
+    let _ = std::fs::remove_dir_all(&base_dir);
 }

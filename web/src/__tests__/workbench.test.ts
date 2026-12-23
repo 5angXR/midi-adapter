@@ -6,7 +6,13 @@ import { WasmClient } from "../engine/wasmClient";
 import { DEMO_AMP_SPEC_TOML, DEMO_PEDAL_SPEC_TOML } from "../presets/demoSpec";
 import { decodeBleMidiPkt, encodeBleMidiPkt } from "../transport/bleMidi";
 import { decodeBinWsFrame } from "../transport/bridgeWs";
-import { arrLen, u8Len } from "../utils/platform";
+import {
+  formatCaptureJsonChunks,
+  formatCaptureJsonlChunks,
+  parseCaptureImportText,
+} from "../utils/captureFormat";
+import { arrLen, toJsonStr, u8Len } from "../utils/platform";
+import { inspectByteSpan, makeEmptyScope } from "../utils/spanInspector";
 
 async function loadRealWasm(): Promise<WasmClient> {
   const wasmPath = resolve(__dirname, "../../public/adapter_wasm.wasm");
@@ -354,9 +360,39 @@ write_lens = { bit_offset = 8, bit_width = 8, signed = false, endian = "Little" 
       ],
       {
         fields: [
-          { start_col: 8, end_col: 9, role: "opcode", label: "Opcode" },
-          { start_col: 9, end_col: 13, role: "address", label: "Address" },
-          { start_col: 13, end_col: 17, role: "payload", label: "Data" },
+          {
+            start_col: 8,
+            end_col: 9,
+            role: "opcode",
+            label: "Opcode",
+            custom_key: null,
+            codec: "auto",
+            constraint: { kind: "auto" },
+            scope: makeEmptyScope(),
+            bit_slice: null,
+          },
+          {
+            start_col: 9,
+            end_col: 13,
+            role: "address",
+            label: "Address",
+            custom_key: null,
+            codec: "auto",
+            constraint: { kind: "auto" },
+            scope: makeEmptyScope(),
+            bit_slice: null,
+          },
+          {
+            start_col: 13,
+            end_col: 17,
+            role: "payload",
+            label: "Data",
+            custom_key: null,
+            codec: "auto",
+            constraint: { kind: "auto" },
+            scope: makeEmptyScope(),
+            bit_slice: null,
+          },
         ],
       },
     );
@@ -413,5 +449,119 @@ write_lens = { bit_offset = 8, bit_width = 8, signed = false, endian = "Little" 
     if (done.status === "tx_runner_evt") {
       expect(done.evt_kind).toBe("completed");
     }
+  });
+
+  it("auto-suggests scoped annotations via WASM inspectFrames and decodes spans accurately", async () => {
+    const wasm = await loadRealWasm();
+    const hsReq = [
+      0xf0, 0x21, 0x25, 0x7f, 0x56, 0x45, 0x01, 0x2c, 0x11, 0x00, 0x00, 0x38, 0x00, 0x0e, 0x02,
+      0xf7,
+    ];
+    const hsRep = [
+      0xf0, 0x21, 0x25, 0x7f, 0x56, 0x45, 0x01, 0x2c, 0x12, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0xf7,
+    ];
+    const inspected = wasm.inspectFrames(
+      [
+        { seq: 1, ts_ms: 10, dir: "host_to_dev", bytes: hsReq },
+        { seq: 2, ts_ms: 11, dir: "dev_to_host", bytes: hsRep },
+      ],
+      { fields: [] },
+    );
+    expect(inspected.status).toBe("frames_inspected");
+    if (inspected.status !== "frames_inspected") {
+      return;
+    }
+    expect(inspected.report.shared_prefix_len).toBe(8);
+    expect(inspected.report.opcode_col).toBe(8);
+    expect(arrLen(inspected.report.families)).toBe(2);
+
+    const primaries = inspected.report.suggestions
+      .filter((s) => s.layer === "primary")
+      .map((s) => s.annotation);
+    const learned = wasm.learnTransactions(
+      [
+        { seq: 1, ts_ms: 10, dir: "host_to_dev", bytes: hsReq },
+        { seq: 2, ts_ms: 11, dir: "dev_to_host", bytes: hsRep },
+      ],
+      { fields: primaries },
+    );
+    expect(learned.status).toBe("tx_learned");
+    if (learned.status === "tx_learned") {
+      expect(arrLen(learned.findings)).toBe(1);
+    }
+
+    const echoSpan = inspectByteSpan({
+      currBytes: hsReq,
+      familySamples: [hsReq],
+      pairedBytes: hsRep,
+      startCol: 9,
+      endCol: 13,
+      bitSlice: null,
+    });
+    expect(echoSpan.allMidiU7).toBe(true);
+    expect(echoSpan.peerEchoText).toContain("完全回显");
+    const u7Be = echoSpan.decodedItems.find((item) => item.codec === "midi_u7_be");
+    expect(u7Be?.rawInt).toBe(7168);
+
+    const nibSpan = inspectByteSpan({
+      currBytes: hsReq,
+      familySamples: [hsReq],
+      pairedBytes: hsRep,
+      startCol: 13,
+      endCol: 15,
+      bitSlice: null,
+    });
+    expect(nibSpan.allNibble).toBe(true);
+    const nibBe = nibSpan.decodedItems.find((item) => item.codec === "nibble_be");
+    expect(nibBe?.rawInt).toBe(0xe2);
+  });
+
+  it("exports multi-line JSONL/JSON capture files and roundtrips legacy arrays", (): void => {
+    const entries = [
+      {
+        seq: 1,
+        ts_ms: 1000,
+        bus: 1,
+        dev_addr: 3,
+        src_label: "USB 1:3",
+        dir: "Host -> Dev" as const,
+        phase: "action" as const,
+        bytes: [0xf0, 0x21, 0x25, 0x11, 0xf7],
+      },
+      {
+        seq: 2,
+        ts_ms: 1012,
+        bus: 1,
+        dev_addr: 3,
+        src_label: "USB 1:3",
+        dir: "Dev -> Host" as const,
+        phase: "action" as const,
+        bytes: [0xf0, 0x21, 0x25, 0x12, 0xf7],
+      },
+    ];
+
+    const jsonl = formatCaptureJsonlChunks(entries).join("");
+    const jsonlLines = jsonl.trim().split("\n");
+    expect(arrLen(jsonlLines)).toBe(2);
+    expect(jsonl).toContain("F0 21 25 11 F7");
+    expect(jsonl).not.toContain('"bytes"');
+    const reJsonl = parseCaptureImportText(jsonl);
+    expect(arrLen(reJsonl)).toBe(2);
+    expect(reJsonl[0]?.bytes).toEqual([0xf0, 0x21, 0x25, 0x11, 0xf7]);
+    expect(reJsonl[1]?.dir).toBe("Dev -> Host");
+
+    const prettyJson = formatCaptureJsonChunks(entries).join("");
+    const jsonLines = prettyJson.trim().split("\n");
+    expect(arrLen(jsonLines)).toBeGreaterThanOrEqual(7);
+    expect(prettyJson).toContain('"format": "midi_adapter_capture_v1"');
+    const reJson = parseCaptureImportText(prettyJson);
+    expect(arrLen(reJson)).toBe(2);
+    expect(reJson[1]?.bytes).toEqual([0xf0, 0x21, 0x25, 0x12, 0xf7]);
+
+    const legacySingleLine = toJsonStr(entries);
+    const reLegacy = parseCaptureImportText(legacySingleLine);
+    expect(arrLen(reLegacy)).toBe(2);
+    expect(reLegacy[0]?.bytes).toEqual([0xf0, 0x21, 0x25, 0x11, 0xf7]);
   });
 });

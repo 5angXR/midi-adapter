@@ -6,9 +6,10 @@ use adapter_core::{
     IntegrityAlgebra, IntegrityCodec, IntegrityDomain, IntegritySpec, LogicalFrame, MidiSpec,
     MidiStreamParser, NoopPluginHost, OnConnectStep, ParserCfg, PluginHost, ScaleSpec, SessionFsm,
     SessionSpec, StreamTransform, StreamingPcapReader, TransactionRunner, TransactionSpec, TxEvt,
-    TxRunMode, TxRunnerState, TxStepSpec, UsbDir, decode_integrity_bytes, encode_integrity_bytes,
-    encode_logical_frame, eval_integrity, parse_pcap_usb_midi, phys_to_raw, plan_transaction,
-    raw_to_phys, unpack_chain, unpack_group_split, unpack_msb_block, verify_dry_run,
+    TxRunMode, TxRunnerState, TxStepSpec, UsbDir, WireIntCodec, decode_integrity_bytes,
+    encode_integrity_bytes, encode_logical_frame, eval_integrity, parse_pcap_usb_midi, phys_to_raw,
+    plan_transaction, raw_to_phys, unpack_chain, unpack_group_split, unpack_msb_block,
+    verify_dry_run,
 };
 
 struct XorPluginHost;
@@ -616,6 +617,7 @@ fn transaction_plan_dry_run_step_continuous_and_timeout_breaker() {
                         signed: false,
                         endian: Endian::Big,
                     }),
+                    seq_codec: WireIntCodec::RawBits,
                     seq_start: 1,
                     seq_mod: 128,
                     addr_lens: Some(BitLens {
@@ -624,6 +626,7 @@ fn transaction_plan_dry_run_step_continuous_and_timeout_breaker() {
                         signed: false,
                         endian: Endian::Big,
                     }),
+                    addr_codec: WireIntCodec::RawBits,
                     addr_start: 0,
                     addr_stride: 4,
                     pad_byte: Some(0x00),

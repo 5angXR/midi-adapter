@@ -3,11 +3,152 @@ use alloc::string::String as StrBuf;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
+use crate::algebra::Endian;
 use crate::error::CoreError;
 use crate::framing::{HexMask, parse_hex_bytes};
 use crate::lens::{BitLens, write_bits};
 use crate::spec::{MidiSpec, assemble_envelope};
 use crate::transform::PluginHost;
+
+/// Wire encoding strategy for chunk header integers (`seq_ctr` and `address`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireIntCodec {
+    #[default]
+    RawBits,
+    MidiU7Be,
+    MidiU7Le,
+    NibbleBe,
+    NibbleLe,
+}
+
+impl WireIntCodec {
+    /// Returns `true` when the codec is the default bit-packed `RawBits` encoding.
+    pub fn is_raw_bits(&self) -> bool {
+        matches!(self, Self::RawBits)
+    }
+}
+
+/// Decodes an integer from a byte slice according to `codec` and `endian`.
+pub fn read_wire_int(slice: &[u8], codec: WireIntCodec, endian: Endian) -> Option<i64> {
+    if slice.is_empty() || slice.len() > 8 {
+        return None;
+    }
+    match codec {
+        WireIntCodec::RawBits => {
+            let mut acc = 0i64;
+            match endian {
+                Endian::Big => {
+                    for &byte in slice {
+                        acc = (acc << 8) | i64::from(byte);
+                    }
+                }
+                Endian::Little => {
+                    for (idx, &byte) in slice.iter().enumerate() {
+                        acc |= i64::from(byte) << (idx * 8);
+                    }
+                }
+            }
+            Some(acc)
+        }
+        WireIntCodec::MidiU7Be => {
+            if slice.iter().any(|&byte| byte >= 0x80) {
+                return None;
+            }
+            let mut acc = 0i64;
+            for &byte in slice {
+                acc = (acc << 7) | i64::from(byte & 0x7F);
+            }
+            Some(acc)
+        }
+        WireIntCodec::MidiU7Le => {
+            if slice.iter().any(|&byte| byte >= 0x80) {
+                return None;
+            }
+            let mut acc = 0i64;
+            for (idx, &byte) in slice.iter().enumerate() {
+                acc |= i64::from(byte & 0x7F) << (idx * 7);
+            }
+            Some(acc)
+        }
+        WireIntCodec::NibbleBe => {
+            if slice.iter().any(|&byte| byte >= 0x10) {
+                return None;
+            }
+            let mut acc = 0i64;
+            for &byte in slice {
+                acc = (acc << 4) | i64::from(byte & 0x0F);
+            }
+            Some(acc)
+        }
+        WireIntCodec::NibbleLe => {
+            if slice.iter().any(|&byte| byte >= 0x10) {
+                return None;
+            }
+            let mut acc = 0i64;
+            for (idx, &byte) in slice.iter().enumerate() {
+                acc |= i64::from(byte & 0x0F) << (idx * 4);
+            }
+            Some(acc)
+        }
+    }
+}
+
+/// Encodes `val` into a copy of `buf` at `lens` using `codec`.
+pub fn write_wire_int(
+    buf: &[u8],
+    lens: BitLens,
+    codec: WireIntCodec,
+    val: i64,
+) -> Result<Vec<u8>, CoreError> {
+    if codec.is_raw_bits() {
+        return write_bits(buf, lens, val);
+    }
+    if !lens.bit_offset.is_multiple_of(8)
+        || !lens.bit_width.is_multiple_of(8)
+        || lens.bit_width == 0
+    {
+        return Err(CoreError::MalformedPayload);
+    }
+    let byte_start = lens.bit_offset / 8;
+    let byte_width = usize::from(lens.bit_width / 8);
+    let byte_end = byte_start
+        .checked_add(byte_width)
+        .ok_or(CoreError::MalformedPayload)?;
+    if byte_end > buf.len() {
+        return Err(CoreError::MalformedPayload);
+    }
+    let mut out = buf.to_vec();
+    let mut rem = val.max(0) as u64;
+    match codec {
+        WireIntCodec::RawBits => return write_bits(buf, lens, val),
+        WireIntCodec::MidiU7Be => {
+            for idx in (byte_start..byte_end).rev() {
+                out[idx] = (rem & 0x7F) as u8;
+                rem >>= 7;
+            }
+        }
+        WireIntCodec::MidiU7Le => {
+            for slot in &mut out[byte_start..byte_end] {
+                *slot = (rem & 0x7F) as u8;
+                rem >>= 7;
+            }
+        }
+        WireIntCodec::NibbleBe => {
+            for idx in (byte_start..byte_end).rev() {
+                out[idx] = (rem & 0x0F) as u8;
+                rem >>= 4;
+            }
+        }
+        WireIntCodec::NibbleLe => {
+            for slot in &mut out[byte_start..byte_end] {
+                *slot = (rem & 0x0F) as u8;
+                rem >>= 4;
+            }
+        }
+    }
+    Ok(out)
+}
 
 /// Declarative multi-step protocol transaction (handshake, firmware transfer, state dump).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,9 +175,13 @@ pub enum TxStepSpec {
         header_template_unpacked: StrBuf,
         chunk_size: usize,
         seq_lens: Option<BitLens>,
+        #[serde(default, skip_serializing_if = "WireIntCodec::is_raw_bits")]
+        seq_codec: WireIntCodec,
         seq_start: i64,
         seq_mod: u32,
         addr_lens: Option<BitLens>,
+        #[serde(default, skip_serializing_if = "WireIntCodec::is_raw_bits")]
+        addr_codec: WireIntCodec,
         addr_start: i64,
         addr_stride: i64,
         pad_byte: Option<u8>,
@@ -163,9 +308,11 @@ pub fn plan_transaction(
                 header_template_unpacked,
                 chunk_size,
                 seq_lens,
+                seq_codec,
                 seq_start,
                 seq_mod,
                 addr_lens,
+                addr_codec,
                 addr_start,
                 addr_stride,
                 pad_byte,
@@ -198,12 +345,12 @@ pub fn plan_transaction(
                         raw_seq
                     };
                     if let Some(lens) = seq_lens {
-                        hdr = write_bits(&hdr, *lens, eff_seq)?;
+                        hdr = write_wire_int(&hdr, *lens, *seq_codec, eff_seq)?;
                     }
                     if let Some(lens) = addr_lens {
                         let addr_val =
                             addr_start.saturating_add(addr_stride.saturating_mul(chunk_idx as i64));
-                        hdr = write_bits(&hdr, *lens, addr_val)?;
+                        hdr = write_wire_int(&hdr, *lens, *addr_codec, addr_val)?;
                     }
                     let mut unpacked = Vec::with_capacity(hdr.len() + *chunk_size);
                     unpacked.extend_from_slice(&hdr);

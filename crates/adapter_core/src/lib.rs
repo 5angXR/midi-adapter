@@ -32,7 +32,8 @@ pub use spec::{
 };
 pub use transaction::{
     DryRunDiff, PlannedTxFrame, TransactionRunner, TransactionSpec, TxEvt, TxProgressSnap,
-    TxRunMode, TxRunnerState, TxStepSpec, plan_transaction, verify_dry_run,
+    TxRunMode, TxRunnerState, TxStepSpec, WireIntCodec, plan_transaction, read_wire_int,
+    verify_dry_run, write_wire_int,
 };
 pub use transform::{
     NoopPluginHost, PluginHost, StreamTransform, pack_chain, pack_group_split, pack_msb_block,

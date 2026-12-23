@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use adapter_core::{
     BitLens, DevMeta, Endian, EnvelopeSpec, FrameSpan, IntegritySpec, MidiSpec, StreamTransform,
-    TransactionSpec, TxStepSpec, UsbDir,
+    TransactionSpec, TxStepSpec, UsbDir, WireIntCodec, read_wire_int,
 };
 
 use crate::error::InferError;
@@ -29,22 +29,169 @@ pub struct DirectedFrame {
 #[serde(rename_all = "snake_case")]
 pub enum FieldRole {
     Header,
+    ModelId,
     Opcode,
+    SubOpcode,
     Address,
     SeqCtr,
+    TotalCnt,
     Len,
+    StatusAck,
     Payload,
+    Padding,
     Checksum,
+    Custom,
     Ignore,
 }
 
-/// User-supplied annotation covering `[start_col .. end_col)` within a SysEx frame.
+/// Explicit encoding hint attached to an annotated byte span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldCodec {
+    #[default]
+    Auto,
+    RawBytes,
+    Ascii,
+    U8,
+    U16Be,
+    U16Le,
+    U24Be,
+    U24Le,
+    U32Be,
+    U32Le,
+    MidiU7Be,
+    MidiU7Le,
+    NibbleBe,
+    NibbleLe,
+}
+
+impl FieldCodec {
+    /// Maps a field codec into `(WireIntCodec, Endian)` when integer decoding applies.
+    pub fn as_wire_int(self) -> Option<(WireIntCodec, Endian)> {
+        match self {
+            Self::U8 | Self::U16Be | Self::U24Be | Self::U32Be => {
+                Some((WireIntCodec::RawBits, Endian::Big))
+            }
+            Self::U16Le | Self::U24Le | Self::U32Le => {
+                Some((WireIntCodec::RawBits, Endian::Little))
+            }
+            Self::MidiU7Be => Some((WireIntCodec::MidiU7Be, Endian::Big)),
+            Self::MidiU7Le => Some((WireIntCodec::MidiU7Le, Endian::Little)),
+            Self::NibbleBe => Some((WireIntCodec::NibbleBe, Endian::Big)),
+            Self::NibbleLe => Some((WireIntCodec::NibbleLe, Endian::Little)),
+            Self::Auto | Self::RawBytes | Self::Ascii => None,
+        }
+    }
+}
+
+/// Optional matching or generation constraint guiding transaction learners.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FieldConstraint {
+    #[default]
+    Auto,
+    FixedConst,
+    WildcardAny,
+    EchoReq,
+    Increment {
+        stride: i64,
+        modulo: u32,
+    },
+}
+
+/// Optional sub-byte bit slice relative to the annotated byte span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BitSlice {
+    pub bit_offset: usize,
+    pub bit_width: u8,
+}
+
+/// Scoping rule deciding which frames inherit a `FieldAnnotation`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnnotationScope {
+    pub dir: Option<UsbDir>,
+    pub exact_len: Option<usize>,
+    pub match_col: Option<usize>,
+    pub match_bytes: Vec<u8>,
+}
+
+impl AnnotationScope {
+    /// Returns `true` when this scope matches the given frame direction and bytes.
+    pub fn matches(&self, dir: UsbDir, bytes: &[u8]) -> bool {
+        if let Some(req_dir) = self.dir
+            && req_dir != dir
+        {
+            return false;
+        }
+        if let Some(req_len) = self.exact_len
+            && bytes.len() != req_len
+        {
+            return false;
+        }
+        if let Some(col) = self.match_col
+            && !self.match_bytes.is_empty()
+        {
+            let Some(end) = col.checked_add(self.match_bytes.len()) else {
+                return false;
+            };
+            if end > bytes.len() || bytes[col..end] != self.match_bytes[..] {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Specificity weight used so narrower frame-family scopes override global rules.
+    pub fn specificity(&self) -> u8 {
+        let mut score = 0u8;
+        if self.dir.is_some() {
+            score += 1;
+        }
+        if self.match_col.is_some() && !self.match_bytes.is_empty() {
+            score += 2;
+        }
+        if self.exact_len.is_some() {
+            score += 4;
+        }
+        score
+    }
+}
+
+/// User-supplied annotation covering `[start_col .. end_col)` within matching frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldAnnotation {
     pub start_col: usize,
     pub end_col: usize,
     pub role: FieldRole,
     pub label: StrBuf,
+    #[serde(default)]
+    pub custom_key: Option<StrBuf>,
+    #[serde(default)]
+    pub codec: FieldCodec,
+    #[serde(default)]
+    pub constraint: FieldConstraint,
+    #[serde(default)]
+    pub scope: AnnotationScope,
+    #[serde(default)]
+    pub bit_slice: Option<BitSlice>,
+}
+
+impl FieldAnnotation {
+    /// Constructs a global annotation with default codec and auto constraint.
+    pub fn simple(start_col: usize, end_col: usize, role: FieldRole, label: &str) -> Self {
+        Self {
+            start_col,
+            end_col,
+            role,
+            label: StrBuf::from(label),
+            custom_key: None,
+            codec: FieldCodec::Auto,
+            constraint: FieldConstraint::Auto,
+            scope: AnnotationScope::default(),
+            bit_slice: None,
+        }
+    }
 }
 
 /// Collection of user-supplied protocol field annotations guiding learners.
@@ -54,14 +201,57 @@ pub struct UserAnnotations {
 }
 
 impl UserAnnotations {
-    /// Returns the first annotation matching `role`.
+    /// Returns valid annotations applicable to `(dir, bytes)`, ordered by descending specificity.
+    pub fn applicable_to(&self, dir: UsbDir, bytes: &[u8]) -> Vec<&FieldAnnotation> {
+        let mut out: Vec<&FieldAnnotation> = self
+            .fields
+            .iter()
+            .filter(|item| item.start_col < item.end_col && item.scope.matches(dir, bytes))
+            .collect();
+        out.sort_by_key(|a| core::cmp::Reverse(a.scope.specificity()));
+        out
+    }
+
+    /// Returns the most specific annotation matching `role` for the given frame.
+    pub fn find_role_for(
+        &self,
+        role: FieldRole,
+        dir: UsbDir,
+        bytes: &[u8],
+    ) -> Option<&FieldAnnotation> {
+        self.applicable_to(dir, bytes)
+            .into_iter()
+            .find(|item| item.role == role)
+    }
+
+    /// Returns all applicable annotations matching `role` ordered by descending specificity.
+    pub fn all_of_role_for(
+        &self,
+        role: FieldRole,
+        dir: UsbDir,
+        bytes: &[u8],
+    ) -> Vec<&FieldAnnotation> {
+        self.applicable_to(dir, bytes)
+            .into_iter()
+            .filter(|item| item.role == role)
+            .collect()
+    }
+
+    /// Returns the most specific annotation covering byte column `col` for the given frame.
+    pub fn col_ann_for(&self, col: usize, dir: UsbDir, bytes: &[u8]) -> Option<&FieldAnnotation> {
+        self.applicable_to(dir, bytes)
+            .into_iter()
+            .find(|item| col >= item.start_col && col < item.end_col)
+    }
+
+    /// Returns the first annotation matching `role` regardless of scope.
     pub fn find_role(&self, role: FieldRole) -> Option<&FieldAnnotation> {
         self.fields
             .iter()
             .find(|item| item.role == role && item.start_col < item.end_col)
     }
 
-    /// Returns all valid annotations matching `role`.
+    /// Returns all valid annotations matching `role` regardless of scope.
     pub fn all_of_role(&self, role: FieldRole) -> Vec<&FieldAnnotation> {
         self.fields
             .iter()
@@ -171,14 +361,14 @@ impl ProtocolLearner for HandshakePairLearner {
         let mut idx = 0usize;
         let mut step_num = 1usize;
 
-        let has_op_ann = ctx.annotations.find_role(FieldRole::Opcode).is_some();
         while idx < ctx.frames.len() {
             let curr = &ctx.frames[idx];
             if curr.dir != UsbDir::HostToDev || !is_sysex(&curr.bytes) {
                 idx += 1;
                 continue;
             }
-            let key = frame_group_key(&curr.bytes, ctx.annotations);
+            let key = frame_group_key(curr.dir, &curr.bytes, ctx.annotations);
+            let has_op_ann = has_opcode_ann(curr.dir, &curr.bytes, ctx.annotations);
             let is_chunk_member = if has_op_ann {
                 chunk_keys.iter().any(|ck| ck.tag == key.tag)
             } else {
@@ -196,14 +386,14 @@ impl ProtocolLearner for HandshakePairLearner {
 
             let (expect_mask, confidence, summary, consumed) = if let Some(rep) = reply {
                 let mask = build_reply_mask(&curr.bytes, &rep.bytes, ctx.annotations);
-                let addr_matched = addr_echoes(&curr.bytes, &rep.bytes, ctx.annotations);
-                let conf = if addr_matched { 0.96 } else { 0.85 };
+                let echoed = echo_field_matches(&curr.bytes, &rep.bytes, ctx.annotations);
+                let conf = if echoed { 0.96 } else { 0.85 };
                 let sum = format!(
                     "Host {}B -> Dev {}B reply (dt={}ms{})",
                     curr.bytes.len(),
                     rep.bytes.len(),
                     rep.ts_ms.saturating_sub(curr.ts_ms),
-                    if addr_matched { ", address echoed" } else { "" }
+                    if echoed { ", field echoed" } else { "" }
                 );
                 (Some(mask), conf, sum, 2usize)
             } else {
@@ -261,7 +451,7 @@ impl ProtocolLearner for ChunkStreamLearner {
             if frame.dir != UsbDir::HostToDev || !is_sysex(&frame.bytes) {
                 continue;
             }
-            let key = frame_group_key(&frame.bytes, ctx.annotations);
+            let key = frame_group_key(frame.dir, &frame.bytes, ctx.annotations);
             if let Some((_, indices)) = grouped.iter_mut().find(|(k, _)| *k == key) {
                 indices.push(idx);
             } else {
@@ -270,7 +460,6 @@ impl ProtocolLearner for ChunkStreamLearner {
         }
 
         let mut findings = Vec::new();
-        let has_op_ann = ctx.annotations.find_role(FieldRole::Opcode).is_some();
         for (stream_idx, (key, indices)) in grouped.into_iter().enumerate() {
             if indices.len() < 3 {
                 continue;
@@ -283,32 +472,37 @@ impl ProtocolLearner for ChunkStreamLearner {
             if frame_len < 6 {
                 continue;
             }
+            let sample = &raw_frames[0];
+            let has_op_ann = has_opcode_ann(UsbDir::HostToDev, sample, ctx.annotations);
             let has_short_tail = if has_op_ann && let Some(&last_idx) = indices.last() {
                 ctx.frames.iter().skip(last_idx + 1).any(|cand| {
                     cand.dir == UsbDir::HostToDev
                         && is_sysex(&cand.bytes)
                         && cand.bytes.len() < frame_len
-                        && frame_group_key(&cand.bytes, ctx.annotations).tag == key.tag
+                        && frame_group_key(cand.dir, &cand.bytes, ctx.annotations).tag == key.tag
                 })
             } else {
                 false
             };
             let first_seq = ctx.frames[indices[0]].seq;
-            let solved_ck = solve_integrity(&raw_frames).ok().map(|s| s.spec);
+            let raw_ck = solve_integrity(&raw_frames).ok().map(|s| s.spec);
             let profiles = profile_cluster(&raw_frames);
 
-            let (prefix_len, ck_end) =
-                determine_chunk_bounds(&raw_frames, solved_ck, ctx.annotations);
+            let (prefix_len, ck_end) = determine_chunk_bounds(&raw_frames, raw_ck, ctx.annotations);
+            let solved_ck = raw_ck.filter(|ck| {
+                let ck_start = ck.target_span.start_from_head;
+                ck_start >= frame_len.saturating_sub(ck_end)
+            });
             if frame_len <= prefix_len + ck_end {
                 continue;
             }
             let wire_payload_len = frame_len - prefix_len - ck_end;
 
-            // Detect header inside payload: SeqCtr + Address fields (annotated or inferred).
             let seq_info = detect_seq_field(&raw_frames, prefix_len, &profiles, ctx.annotations);
             let addr_info =
                 detect_addr_field(&raw_frames, prefix_len, frame_len - ck_end, ctx.annotations);
             let payload_start_abs = determine_data_start(
+                sample,
                 prefix_len,
                 frame_len - ck_end,
                 seq_info.as_ref().map(|s| s.abs_end),
@@ -316,7 +510,16 @@ impl ProtocolLearner for ChunkStreamLearner {
                 ctx.annotations,
             );
             let hdr_len = payload_start_abs.saturating_sub(prefix_len);
-            let chunk_size = wire_payload_len.saturating_sub(hdr_len);
+            let wire_chunk_bytes = wire_payload_len.saturating_sub(hdr_len);
+            if wire_chunk_bytes == 0 {
+                continue;
+            }
+
+            let pay_ann =
+                ctx.annotations
+                    .find_role_for(FieldRole::Payload, UsbDir::HostToDev, sample);
+            let (transforms, chunk_size) =
+                detect_payload_transform(&raw_frames, payload_start_abs, wire_chunk_bytes, pay_ann);
             if chunk_size == 0 {
                 continue;
             }
@@ -332,12 +535,16 @@ impl ProtocolLearner for ChunkStreamLearner {
                     end_from_tail: ck_end,
                 },
                 integrity: solved_ck,
-                transforms: vec![StreamTransform::Identity],
+                transforms,
                 chunking: None,
             };
 
-            let ack_mask =
-                infer_chunk_ack_mask(ctx.frames, &indices, seq_info.as_ref().map(|s| s.abs_col));
+            let ack_mask = infer_chunk_ack_mask(
+                ctx.frames,
+                &indices,
+                seq_info.as_ref().map(|s| s.abs_col),
+                ctx.annotations,
+            );
             let mut envs = BTreeMap::new();
             envs.insert(env_name.clone(), env);
 
@@ -354,8 +561,8 @@ impl ProtocolLearner for ChunkStreamLearner {
             }
             if let Some(a) = &addr_info {
                 summary_parts.push(format!(
-                    "addr@col{}..{} (start=0x{:X}, stride={})",
-                    a.abs_start, a.abs_end, a.start, a.stride
+                    "addr@col{}..{} (start=0x{:X}, stride={}, codec={:?})",
+                    a.abs_start, a.abs_end, a.start, a.stride, a.codec
                 ));
             }
             if solved_ck.is_some() {
@@ -387,9 +594,13 @@ impl ProtocolLearner for ChunkStreamLearner {
                     header_template_unpacked: format_hex(hdr_tpl),
                     chunk_size,
                     seq_lens: seq_info.as_ref().map(|s| s.lens),
+                    seq_codec: seq_info.as_ref().map_or(WireIntCodec::RawBits, |s| s.codec),
                     seq_start: seq_info.as_ref().map_or(0, |s| s.start),
                     seq_mod: seq_info.as_ref().map_or(0, |s| s.modulo),
                     addr_lens: addr_info.as_ref().map(|a| a.lens),
+                    addr_codec: addr_info
+                        .as_ref()
+                        .map_or(WireIntCodec::RawBits, |a| a.codec),
                     addr_start: addr_info.as_ref().map_or(0, |a| a.start),
                     addr_stride: addr_info.as_ref().map_or(0, |a| a.stride),
                     pad_byte: if has_short_tail { None } else { Some(0x00) },
@@ -459,18 +670,31 @@ struct GroupKey {
     tag: Vec<u8>,
 }
 
-fn is_sysex(bytes: &[u8]) -> bool {
+pub(crate) fn is_sysex(bytes: &[u8]) -> bool {
     bytes.len() >= 3 && bytes.first() == Some(&0xF0) && bytes.last() == Some(&0xF7)
 }
 
-fn frame_group_key(bytes: &[u8], ann: &UserAnnotations) -> GroupKey {
-    if let Some(op_ann) = ann.find_role(FieldRole::Opcode)
-        && op_ann.end_col <= bytes.len()
-    {
-        return GroupKey {
-            len: bytes.len(),
-            tag: bytes[op_ann.start_col..op_ann.end_col].to_vec(),
-        };
+fn has_opcode_ann(dir: UsbDir, bytes: &[u8], ann: &UserAnnotations) -> bool {
+    ann.find_role_for(FieldRole::Opcode, dir, bytes).is_some()
+}
+
+fn frame_group_key(dir: UsbDir, bytes: &[u8], ann: &UserAnnotations) -> GroupKey {
+    let mut ops = ann.all_of_role_for(FieldRole::Opcode, dir, bytes);
+    ops.extend(ann.all_of_role_for(FieldRole::SubOpcode, dir, bytes));
+    if !ops.is_empty() {
+        ops.sort_by_key(|a| a.start_col);
+        let mut tag = Vec::new();
+        for op_ann in ops {
+            if op_ann.end_col <= bytes.len() {
+                tag.extend_from_slice(&bytes[op_ann.start_col..op_ann.end_col]);
+            }
+        }
+        if !tag.is_empty() {
+            return GroupKey {
+                len: bytes.len(),
+                tag,
+            };
+        }
     }
     let hdr_len = bytes.len().clamp(1, 5);
     GroupKey {
@@ -485,7 +709,7 @@ fn detect_chunk_run_keys(frames: &[DirectedFrame], ann: &UserAnnotations) -> Vec
         if frame.dir != UsbDir::HostToDev || !is_sysex(&frame.bytes) {
             continue;
         }
-        let key = frame_group_key(&frame.bytes, ann);
+        let key = frame_group_key(frame.dir, &frame.bytes, ann);
         if let Some((_, cnt)) = cnts.iter_mut().find(|(k, _)| *k == key) {
             *cnt += 1;
         } else {
@@ -497,31 +721,48 @@ fn detect_chunk_run_keys(frames: &[DirectedFrame], ann: &UserAnnotations) -> Vec
         .collect()
 }
 
-fn addr_echoes(req: &[u8], rep: &[u8], ann: &UserAnnotations) -> bool {
-    let Some(addr) = ann.find_role(FieldRole::Address) else {
-        return false;
-    };
-    addr.end_col <= req.len()
-        && addr.end_col <= rep.len()
-        && req[addr.start_col..addr.end_col] == rep[addr.start_col..addr.end_col]
+fn echo_field_matches(req: &[u8], rep: &[u8], ann: &UserAnnotations) -> bool {
+    for item in ann.applicable_to(UsbDir::DevToHost, rep) {
+        let is_echo_cand = matches!(item.role, FieldRole::Address | FieldRole::SeqCtr)
+            || matches!(item.constraint, FieldConstraint::EchoReq);
+        if is_echo_cand
+            && item.end_col <= req.len()
+            && item.end_col <= rep.len()
+            && req[item.start_col..item.end_col] == rep[item.start_col..item.end_col]
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn build_reply_mask(req: &[u8], rep: &[u8], ann: &UserAnnotations) -> StrBuf {
-    let payload_ann = ann.find_role(FieldRole::Payload);
-    let ck_ann = ann.find_role(FieldRole::Checksum);
-    let ig_anns = ann.all_of_role(FieldRole::Ignore);
+    let has_rep_payload = ann
+        .find_role_for(FieldRole::Payload, UsbDir::DevToHost, rep)
+        .is_some();
     let mut tokens = Vec::with_capacity(rep.len());
     for (col, &byte) in rep.iter().enumerate() {
-        let is_edge = col == 0 || col + 1 == rep.len();
-        let is_wild = !is_edge
-            && (payload_ann.is_some_and(|a| col >= a.start_col && col < a.end_col)
-                || ck_ann.is_some_and(|a| col >= a.start_col && col < a.end_col)
-                || ig_anns
-                    .iter()
-                    .any(|a| col >= a.start_col && col < a.end_col)
-                || (payload_ann.is_none()
-                    && col >= req.len().saturating_sub(2)
-                    && col + 1 < rep.len()));
+        if col == 0 || col + 1 == rep.len() {
+            tokens.push(format!("{byte:02X}"));
+            continue;
+        }
+        let is_wild = if let Some(col_ann) = ann.col_ann_for(col, UsbDir::DevToHost, rep) {
+            match &col_ann.constraint {
+                FieldConstraint::FixedConst => false,
+                FieldConstraint::WildcardAny => true,
+                FieldConstraint::EchoReq => req.get(col) != Some(&byte),
+                FieldConstraint::Increment { .. } => true,
+                FieldConstraint::Auto => matches!(
+                    col_ann.role,
+                    FieldRole::Payload
+                        | FieldRole::Checksum
+                        | FieldRole::Ignore
+                        | FieldRole::Padding
+                ),
+            }
+        } else {
+            !has_rep_payload && col >= req.len().saturating_sub(2)
+        };
         if is_wild {
             tokens.push(StrBuf::from("??"));
         } else {
@@ -536,11 +777,18 @@ fn determine_chunk_bounds(
     solved_ck: Option<IntegritySpec>,
     ann: &UserAnnotations,
 ) -> (usize, usize) {
-    let frame_len = frames[0].len();
-    let ck_end = if let Some(ck_ann) = ann.find_role(FieldRole::Checksum)
+    let sample = &frames[0];
+    let frame_len = sample.len();
+    let ck_end = if let Some(ck_ann) =
+        ann.find_role_for(FieldRole::Checksum, UsbDir::HostToDev, sample)
         && ck_ann.start_col < frame_len
     {
         frame_len - ck_ann.start_col
+    } else if let Some(pay_ann) = ann.find_role_for(FieldRole::Payload, UsbDir::HostToDev, sample)
+        && pay_ann.end_col <= frame_len.saturating_sub(1)
+    {
+        // Respect explicit human Payload boundary over speculative checksum matches.
+        frame_len - pay_ann.end_col
     } else if let Some(ck) = solved_ck {
         frame_len - ck.target_span.start_from_head
     } else {
@@ -548,16 +796,19 @@ fn determine_chunk_bounds(
     };
 
     let mut prefix_len = common_prefix_len(frames);
-    if let Some(op_ann) = ann.find_role(FieldRole::Opcode) {
+    if let Some(op_ann) = ann.find_role_for(FieldRole::Opcode, UsbDir::HostToDev, sample) {
         prefix_len = prefix_len.min(op_ann.end_col);
     }
-    if let Some(seq_ann) = ann.find_role(FieldRole::SeqCtr) {
+    if let Some(sub_ann) = ann.find_role_for(FieldRole::SubOpcode, UsbDir::HostToDev, sample) {
+        prefix_len = prefix_len.min(sub_ann.end_col);
+    }
+    if let Some(seq_ann) = ann.find_role_for(FieldRole::SeqCtr, UsbDir::HostToDev, sample) {
         prefix_len = prefix_len.min(seq_ann.start_col);
     }
-    if let Some(addr_ann) = ann.find_role(FieldRole::Address) {
+    if let Some(addr_ann) = ann.find_role_for(FieldRole::Address, UsbDir::HostToDev, sample) {
         prefix_len = prefix_len.min(addr_ann.start_col);
     }
-    if let Some(pay_ann) = ann.find_role(FieldRole::Payload) {
+    if let Some(pay_ann) = ann.find_role_for(FieldRole::Payload, UsbDir::HostToDev, sample) {
         prefix_len = prefix_len.min(pay_ann.start_col);
     }
     prefix_len = prefix_len.clamp(1, frame_len.saturating_sub(ck_end + 1));
@@ -565,13 +816,14 @@ fn determine_chunk_bounds(
 }
 
 fn determine_data_start(
+    sample: &[u8],
     prefix_len: usize,
     payload_end: usize,
     seq_end: Option<usize>,
     addr_end: Option<usize>,
     ann: &UserAnnotations,
 ) -> usize {
-    if let Some(pay_ann) = ann.find_role(FieldRole::Payload)
+    if let Some(pay_ann) = ann.find_role_for(FieldRole::Payload, UsbDir::HostToDev, sample)
         && pay_ann.start_col >= prefix_len
         && pay_ann.start_col < payload_end
     {
@@ -583,10 +835,43 @@ fn determine_data_start(
     meta_end.min(payload_end.saturating_sub(1))
 }
 
+fn detect_payload_transform(
+    raw_frames: &[Vec<u8>],
+    payload_start_abs: usize,
+    wire_chunk_bytes: usize,
+    pay_ann: Option<&FieldAnnotation>,
+) -> (Vec<StreamTransform>, usize) {
+    if let Some(ann) = pay_ann {
+        let all_nibble = wire_chunk_bytes.is_multiple_of(2)
+            && raw_frames.iter().all(|frame| {
+                let end = (payload_start_abs + wire_chunk_bytes).min(frame.len());
+                frame[payload_start_abs..end].iter().all(|&b| b < 0x10)
+            });
+        if all_nibble {
+            let endian = match ann.codec {
+                FieldCodec::NibbleBe => Some(Endian::Big),
+                FieldCodec::NibbleLe => Some(Endian::Little),
+                _ => None,
+            };
+            if let Some(end) = endian {
+                return (
+                    vec![StreamTransform::GroupSplit {
+                        chunk_bits: 4,
+                        endian: end,
+                    }],
+                    wire_chunk_bytes / 2,
+                );
+            }
+        }
+    }
+    (vec![StreamTransform::Identity], wire_chunk_bytes)
+}
+
 struct DetectedSeq {
     abs_col: usize,
     abs_end: usize,
     lens: BitLens,
+    codec: WireIntCodec,
     start: i64,
     modulo: u32,
 }
@@ -597,30 +882,57 @@ fn detect_seq_field(
     profiles: &[crate::profile::ColProfile],
     ann: &UserAnnotations,
 ) -> Option<DetectedSeq> {
-    let cand_col = if let Some(seq_ann) = ann.find_role(FieldRole::SeqCtr) {
-        Some(seq_ann.start_col)
+    let sample = &frames[0];
+    let explicit_ann = ann.find_role_for(FieldRole::SeqCtr, UsbDir::HostToDev, sample);
+    let (start_col, end_col) = if let Some(seq_ann) = explicit_ann {
+        (seq_ann.start_col, seq_ann.end_col)
     } else {
-        profiles
+        let col = profiles
             .iter()
             .find(|p| p.role == ColRole::SeqCtr && p.col >= prefix_len)
-            .map(|p| p.col)
-    }?;
-    if cand_col < prefix_len || cand_col >= frames[0].len() {
+            .map(|p| p.col)?;
+        (col, col + 1)
+    };
+    if start_col < prefix_len || end_col > sample.len() || start_col >= end_col {
         return None;
     }
-    let rel_byte = cand_col - prefix_len;
-    let first = i64::from(frames[0][cand_col]);
-    let all_u7 = frames.iter().all(|f| f[cand_col] < 0x80);
-    let modulo = if all_u7 { 128 } else { 256 };
+    let width_bytes = end_col - start_col;
+    let rel_byte = start_col - prefix_len;
+
+    let (codec, endian, modulo_opt) = if let Some(seq_ann) = explicit_ann {
+        let (c, e) = seq_ann
+            .codec
+            .as_wire_int()
+            .unwrap_or((WireIntCodec::RawBits, Endian::Big));
+        let m = match seq_ann.constraint {
+            FieldConstraint::Increment { modulo, .. } if modulo > 0 => Some(modulo),
+            _ => None,
+        };
+        (c, e, m)
+    } else {
+        (WireIntCodec::RawBits, Endian::Big, None)
+    };
+
+    let first = read_wire_int(&sample[start_col..end_col], codec, endian)?;
+    let all_u7 = frames
+        .iter()
+        .all(|f| f[start_col..end_col].iter().all(|&b| b < 0x80));
+    let modulo = modulo_opt.unwrap_or(if width_bytes == 1 && all_u7 { 128 } else { 256 });
+    let (bit_offset, bit_width) = if let Some(bs) = explicit_ann.and_then(|a| a.bit_slice) {
+        (rel_byte * 8 + bs.bit_offset, bs.bit_width)
+    } else {
+        (rel_byte * 8, (width_bytes * 8) as u8)
+    };
     Some(DetectedSeq {
-        abs_col: cand_col,
-        abs_end: cand_col + 1,
+        abs_col: start_col,
+        abs_end: end_col,
         lens: BitLens {
-            bit_offset: rel_byte * 8,
-            bit_width: 8,
+            bit_offset,
+            bit_width,
             signed: false,
-            endian: Endian::Big,
+            endian,
         },
+        codec,
         start: first,
         modulo,
     })
@@ -630,6 +942,7 @@ struct DetectedAddr {
     abs_start: usize,
     abs_end: usize,
     lens: BitLens,
+    codec: WireIntCodec,
     start: i64,
     stride: i64,
 }
@@ -640,7 +953,8 @@ fn detect_addr_field(
     payload_end: usize,
     ann: &UserAnnotations,
 ) -> Option<DetectedAddr> {
-    let addr_ann = ann.find_role(FieldRole::Address)?;
+    let sample = &frames[0];
+    let addr_ann = ann.find_role_for(FieldRole::Address, UsbDir::HostToDev, sample)?;
     if addr_ann.start_col < prefix_len || addr_ann.end_col > payload_end {
         return None;
     }
@@ -648,15 +962,29 @@ fn detect_addr_field(
     if width_bytes == 0 || width_bytes > 4 {
         return None;
     }
-    for endian in [Endian::Big, Endian::Little] {
-        let vals: Vec<i64> = frames
+    let rel_byte = addr_ann.start_col - prefix_len;
+
+    if let Some((codec, endian)) = addr_ann.codec.as_wire_int() {
+        let vals: Option<Vec<i64>> = frames
             .iter()
-            .map(|f| read_u7_or_u8_int(&f[addr_ann.start_col..addr_ann.end_col], endian))
+            .map(|f| read_wire_int(&f[addr_ann.start_col..addr_ann.end_col], codec, endian))
             .collect();
-        if vals.len() >= 2 {
-            let stride = vals[1] - vals[0];
-            if stride > 0 && vals.windows(2).all(|w| w[1] - w[0] == stride) {
-                let rel_byte = addr_ann.start_col - prefix_len;
+        if let Some(decoded) = vals {
+            let explicit_stride = match addr_ann.constraint {
+                FieldConstraint::Increment { stride, .. } if stride > 0 => Some(stride),
+                _ => None,
+            };
+            let stride_opt = if decoded.len() >= 2 {
+                let s = decoded[1] - decoded[0];
+                if s > 0 && decoded.windows(2).all(|w| w[1] - w[0] == s) {
+                    Some(s)
+                } else {
+                    explicit_stride
+                }
+            } else {
+                explicit_stride
+            };
+            if let Some(stride) = stride_opt {
                 return Some(DetectedAddr {
                     abs_start: addr_ann.start_col,
                     abs_end: addr_ann.end_col,
@@ -666,6 +994,43 @@ fn detect_addr_field(
                         signed: false,
                         endian,
                     },
+                    codec,
+                    start: decoded[0],
+                    stride,
+                });
+            }
+        }
+    }
+
+    let cands = [
+        (WireIntCodec::RawBits, Endian::Big),
+        (WireIntCodec::RawBits, Endian::Little),
+        (WireIntCodec::MidiU7Be, Endian::Big),
+        (WireIntCodec::MidiU7Le, Endian::Little),
+        (WireIntCodec::NibbleBe, Endian::Big),
+        (WireIntCodec::NibbleLe, Endian::Little),
+    ];
+    for (codec, endian) in cands {
+        let Some(vals): Option<Vec<i64>> = frames
+            .iter()
+            .map(|f| read_wire_int(&f[addr_ann.start_col..addr_ann.end_col], codec, endian))
+            .collect()
+        else {
+            continue;
+        };
+        if vals.len() >= 2 {
+            let stride = vals[1] - vals[0];
+            if stride > 0 && vals.windows(2).all(|w| w[1] - w[0] == stride) {
+                return Some(DetectedAddr {
+                    abs_start: addr_ann.start_col,
+                    abs_end: addr_ann.end_col,
+                    lens: BitLens {
+                        bit_offset: rel_byte * 8,
+                        bit_width: (width_bytes * 8) as u8,
+                        signed: false,
+                        endian,
+                    },
+                    codec,
                     start: vals[0],
                     stride,
                 });
@@ -675,27 +1040,11 @@ fn detect_addr_field(
     None
 }
 
-fn read_u7_or_u8_int(slice: &[u8], endian: Endian) -> i64 {
-    let mut acc = 0i64;
-    match endian {
-        Endian::Big => {
-            for &b in slice {
-                acc = (acc << 8) | i64::from(b);
-            }
-        }
-        Endian::Little => {
-            for (idx, &b) in slice.iter().enumerate() {
-                acc |= i64::from(b) << (idx * 8);
-            }
-        }
-    }
-    acc
-}
-
 fn infer_chunk_ack_mask(
     frames: &[DirectedFrame],
     chunk_indices: &[usize],
     seq_col: Option<usize>,
+    ann: &UserAnnotations,
 ) -> Option<StrBuf> {
     let mut acks: Vec<(&[u8], Option<u8>)> = Vec::new();
     for &idx in chunk_indices {
@@ -714,9 +1063,36 @@ fn infer_chunk_ack_mask(
     if !acks.iter().all(|(b, _)| b.len() == ack_len) {
         return None;
     }
+    let sample_ack = acks[0].0;
     let mut tokens = Vec::with_capacity(ack_len);
     for col in 0..ack_len {
-        let first = acks[0].0[col];
+        let first = sample_ack[col];
+        let col_ann = ann.col_ann_for(col, UsbDir::DevToHost, sample_ack);
+        if col == 0 || col + 1 == ack_len {
+            tokens.push(format!("{first:02X}"));
+            continue;
+        }
+        if let Some(ca) = col_ann {
+            match ca.constraint {
+                FieldConstraint::WildcardAny => {
+                    tokens.push(StrBuf::from("??"));
+                    continue;
+                }
+                FieldConstraint::FixedConst => {
+                    tokens.push(format!("{first:02X}"));
+                    continue;
+                }
+                FieldConstraint::EchoReq
+                    if acks
+                        .iter()
+                        .all(|(b, seq_opt)| seq_opt.is_some_and(|sv| b[col] == sv)) =>
+                {
+                    tokens.push(StrBuf::from("$seq"));
+                    continue;
+                }
+                _ => {}
+            }
+        }
         if acks.iter().all(|(b, _)| b[col] == first) {
             tokens.push(format!("{first:02X}"));
         } else if acks
@@ -731,12 +1107,13 @@ fn infer_chunk_ack_mask(
     Some(tokens.join(" "))
 }
 
-fn common_prefix_len(frames: &[Vec<u8>]) -> usize {
+pub(crate) fn common_prefix_len(frames: &[Vec<u8>]) -> usize {
     let Some(first) = frames.first() else {
         return 0;
     };
+    let min_len = frames.iter().map(Vec::len).min().unwrap_or(0);
     let mut len = 0usize;
-    while len < first.len() {
+    while len < min_len {
         let byte = first[len];
         if frames.iter().all(|f| f[len] == byte) {
             len += 1;
@@ -747,7 +1124,7 @@ fn common_prefix_len(frames: &[Vec<u8>]) -> usize {
     len
 }
 
-fn format_hex(bytes: &[u8]) -> StrBuf {
+pub(crate) fn format_hex(bytes: &[u8]) -> StrBuf {
     let mut out = StrBuf::with_capacity(bytes.len() * 3);
     for (idx, byte) in bytes.iter().enumerate() {
         if idx > 0 {

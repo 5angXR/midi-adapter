@@ -205,4 +205,23 @@ fn wasm_workbench_executes_load_coalesce_and_poll() {
     )
     .unwrap();
     assert_eq!(ack_resp["evt_kind"], "completed");
+
+    // Verify InspectFrames smart assistance endpoint.
+    let inspect_req = serde_json::json!({
+        "op": "inspect_frames",
+        "frames": [
+            { "seq": 1, "ts_ms": 10, "dir": "host_to_dev", "bytes": [0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x11, 0x00, 0x00, 0x38, 0x00, 0x0E, 0x02, 0xF7] },
+            { "seq": 2, "ts_ms": 11, "dir": "dev_to_host", "bytes": [0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x12, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF7] }
+        ],
+        "annotations": { "fields": [] }
+    });
+    let inspect_resp: JsonVal =
+        serde_json::from_str(&wb.exec_json_str(&to_json_str(&inspect_req).unwrap())).unwrap();
+    assert_eq!(inspect_resp["status"], "frames_inspected");
+    assert_eq!(inspect_resp["report"]["shared_prefix_len"], 8);
+    assert_eq!(inspect_resp["report"]["opcode_col"], 8);
+    assert_eq!(
+        inspect_resp["report"]["families"].as_array().unwrap().len(),
+        2
+    );
 }

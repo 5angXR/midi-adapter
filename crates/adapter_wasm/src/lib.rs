@@ -11,11 +11,11 @@ use adapter_core::{
     raw_to_phys, verify_dry_run,
 };
 use adapter_infer::{
-    ColProfile, ColRole, DirectedFrame, InferredParam, LearnerCtx, LearnerFinding, LearnerRegistry,
-    MergeParamArgs, SynthSpecArgs, TimestampedFrame, UserAnnotations, build_midpoint_replay,
-    cluster_active_frames, infer_monotonic_sweep, infer_snapshot_diff, infer_switch_toggle,
-    learn_quiet_mask, merge_learned_param, profile_cluster, solve_integrity, synthesize_midispec,
-    synthesize_tx_spec,
+    ColProfile, ColRole, DirectedFrame, FrameAssistReport, InferredParam, LearnerCtx,
+    LearnerFinding, LearnerRegistry, MergeParamArgs, SynthSpecArgs, TimestampedFrame,
+    UserAnnotations, build_midpoint_replay, cluster_active_frames, infer_monotonic_sweep,
+    infer_snapshot_diff, infer_switch_toggle, inspect_frames, learn_quiet_mask,
+    merge_learned_param, profile_cluster, solve_integrity, synthesize_midispec, synthesize_tx_spec,
 };
 use adapter_router::{DevSnap, RouteRule, RouterEngine};
 use serde::{Deserialize, Serialize};
@@ -140,6 +140,10 @@ pub enum WasmReq {
         dev_id: StrBuf,
     },
     LearnTransactions {
+        frames: Vec<DirectedFrame>,
+        annotations: UserAnnotations,
+    },
+    InspectFrames {
         frames: Vec<DirectedFrame>,
         annotations: UserAnnotations,
     },
@@ -297,6 +301,9 @@ pub enum WasmResp {
     TxLearned {
         learners: Vec<LearnerInfoDto>,
         findings: Vec<LearnerFinding>,
+    },
+    FramesInspected {
+        report: FrameAssistReport,
     },
     TxPlanned {
         frames: Vec<PlannedFrameDto>,
@@ -485,6 +492,12 @@ impl WasmWorkbench {
                 });
                 WasmResp::TxLearned { learners, findings }
             }
+            WasmReq::InspectFrames {
+                frames,
+                annotations,
+            } => WasmResp::FramesInspected {
+                report: inspect_frames(&frames, &annotations),
+            },
             WasmReq::SynthesizeTxSpec {
                 existing_toml,
                 dev_id,

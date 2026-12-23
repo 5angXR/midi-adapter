@@ -243,13 +243,122 @@ export interface CaptureFilterCfg {
 }
 
 export type FieldRole =
-  "header" | "opcode" | "address" | "seq_ctr" | "len" | "payload" | "checksum" | "ignore";
+  | "header"
+  | "model_id"
+  | "opcode"
+  | "sub_opcode"
+  | "address"
+  | "seq_ctr"
+  | "total_cnt"
+  | "len"
+  | "status_ack"
+  | "payload"
+  | "padding"
+  | "checksum"
+  | "custom"
+  | "ignore";
+
+export type FieldCodec =
+  | "auto"
+  | "raw_bytes"
+  | "ascii"
+  | "u8"
+  | "u16_be"
+  | "u16_le"
+  | "u24_be"
+  | "u24_le"
+  | "u32_be"
+  | "u32_le"
+  | "midi_u7_be"
+  | "midi_u7_le"
+  | "nibble_be"
+  | "nibble_le";
+
+export type FieldConstraint =
+  | { kind: "auto" }
+  | { kind: "fixed_const" }
+  | { kind: "wildcard_any" }
+  | { kind: "echo_req" }
+  | { kind: "increment"; stride: number; modulo: number };
+
+export interface BitSlice {
+  bit_offset: number;
+  bit_width: number;
+}
+
+export type UsbDirWire = "HostToDev" | "DevToHost";
+
+export interface AnnotationScope {
+  dir: UsbDirWire | null;
+  exact_len: number | null;
+  match_col: number | null;
+  match_bytes: readonly number[];
+}
 
 export interface FieldAnnotation {
   start_col: number;
   end_col: number;
   role: FieldRole;
   label: string;
+  custom_key: string | null;
+  codec: FieldCodec;
+  constraint: FieldConstraint;
+  scope: AnnotationScope;
+  bit_slice: BitSlice | null;
+}
+
+export type ColBehaviorKind =
+  | "sysex_framing"
+  | "const"
+  | "ascii_const"
+  | "echo_peer"
+  | "seq_inc"
+  | "addr_stride"
+  | "len_match"
+  | "checksum"
+  | "high_entropy"
+  | "varying";
+
+export interface ColBehaviorDto {
+  col: number;
+  kind: ColBehaviorKind;
+  min_byte: number;
+  max_byte: number;
+  distinct_cnt: number;
+  ascii_char: string | null;
+  hint: string;
+}
+
+export interface FrameFamilyDto {
+  family_id: string;
+  label: string;
+  dir: UsbDirWire;
+  frame_len: number;
+  frame_cnt: number;
+  sample_indices: readonly number[];
+  sample_frames: readonly (readonly number[])[];
+  paired_family_id: string | null;
+  paired_sample: readonly number[] | null;
+  scope: AnnotationScope;
+  col_behaviors: readonly ColBehaviorDto[];
+}
+
+export type SuggestionLayer = "primary" | "detail";
+
+export interface AnnotationSuggestionDto {
+  id: string;
+  layer: SuggestionLayer;
+  family_id: string | null;
+  confidence: number;
+  reason: string;
+  annotation: FieldAnnotation;
+}
+
+export interface FrameAssistReport {
+  shared_prefix_len: number;
+  opcode_col: number | null;
+  families: readonly FrameFamilyDto[];
+  suggestions: readonly AnnotationSuggestionDto[];
 }
 
 export interface UserAnnotations {
@@ -366,6 +475,10 @@ export type WasmResp =
       findings: readonly LearnerFindingDto[];
     }
   | {
+      status: "frames_inspected";
+      report: FrameAssistReport;
+    }
+  | {
       status: "tx_planned";
       frames: readonly PlannedFrameDto[];
       diff: DryRunDiffDto | null;
@@ -384,6 +497,7 @@ export type WasmResp =
     };
 
 export type WireDir = "HostToDev" | "DevToHost" | "RouterOut";
+export type RecordModeWire = "auto_roll" | "append" | "overwrite";
 
 export interface BinWsEvt {
   dir: WireDir;

@@ -186,3 +186,49 @@ export function FilePickBtn(props: {
     </label>
   );
 }
+
+export function ByteCellBtn(props: {
+  className: string;
+  colText: string;
+  hexText: string;
+  subText: string;
+  badgeText: string;
+  title: string;
+  bgColor?: string | undefined;
+  borderColor?: string | undefined;
+  onDragStart: () => void;
+  onDragHover: () => void;
+  onDragEnd: () => void;
+  onClick: () => void;
+}): ReactElement {
+  const inlineStyle =
+    props.bgColor !== undefined || props.borderColor !== undefined
+      ? {
+          backgroundColor: props.bgColor,
+          borderColor: props.borderColor ?? props.bgColor,
+        }
+      : undefined;
+  return createElement(
+    "button",
+    {
+      type: "button",
+      className: props.className,
+      title: props.title,
+      style: inlineStyle,
+      onMouseDown: props.onDragStart,
+      onMouseEnter: props.onDragHover,
+      onMouseUp: props.onDragEnd,
+      onClick: props.onClick,
+    },
+    createElement(
+      "span",
+      { className: "bc-top" },
+      createElement("span", { className: "bc-col" }, props.colText),
+      props.badgeText !== ""
+        ? createElement("span", { className: "bc-badge" }, props.badgeText)
+        : null,
+    ),
+    createElement("span", { className: "bc-hex" }, props.hexText),
+    props.subText !== "" ? createElement("span", { className: "bc-sub" }, props.subText) : null,
+  );
+}

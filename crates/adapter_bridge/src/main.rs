@@ -7,8 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use adapter_bridge::{
     BridgeCfg, DEFAULT_RECORD_MAX_BYTES, MidiPortBackend, MidirBackend, PortConnectCfg,
-    RecordFilter, list_usbpcap_devs, pump_pcap_stream, record_tap_jsonl_filtered,
-    start_bridge_server, start_static_web_server, start_usbpcap_capture_filtered,
+    RecordFilter, RecordMode, list_usbpcap_devs, prepare_record_target, pump_pcap_stream,
+    record_tap_prepared, start_bridge_server, start_static_web_server,
+    start_usbpcap_capture_filtered,
 };
 
 struct CliOpts {
@@ -30,6 +31,7 @@ struct CliOpts {
     usbpcap_addr: Option<u16>,
     record_path: Option<PathBuf>,
     record_max_mb: u64,
+    record_mode: RecordMode,
 }
 
 #[tokio::main]
@@ -116,14 +118,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     print_ports(&backend.list_ports());
 
     let record_task = if let Some(rec_path) = opts.record_path.clone() {
-        let max_bytes = opts.record_max_mb.saturating_mul(1024 * 1024).max(1024);
+        let max_bytes = if opts.record_max_mb == 0 {
+            0
+        } else {
+            opts.record_max_mb.saturating_mul(1024 * 1024)
+        };
+        let target = prepare_record_target(&rec_path, opts.record_mode).await?;
+        let cap_label = if max_bytes == 0 {
+            StrBuf::from("unlimited")
+        } else {
+            format!("{} MB", opts.record_max_mb)
+        };
         println!(
-            "Recording MIDI/SysEx traffic to {} (cap {} MB)",
-            rec_path.display(),
-            opts.record_max_mb
+            "Recording MIDI/SysEx traffic to {} (mode={:?}, cap={cap_label})",
+            target.actual_path.display(),
+            opts.record_mode
         );
-        Some(tokio::spawn(record_tap_jsonl_filtered(
-            rec_path,
+        Some(tokio::spawn(record_tap_prepared(
+            target,
             max_bytes,
             RecordFilter {
                 bus: None,
@@ -176,8 +188,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         && let Ok(Ok(stats)) = task.await
     {
         println!(
-            "Recorder saved {} frame(s) ({} bytes, cap_reached={})",
-            stats.frames_written, stats.bytes_written, stats.cap_reached
+            "Recorder saved {} frame(s) ({} bytes, cap_reached={}) -> {}",
+            stats.frames_written,
+            stats.bytes_written,
+            stats.cap_reached,
+            stats.actual_path.display()
         );
     }
     Ok(())
@@ -243,6 +258,7 @@ fn parse_cli_opts() -> Result<CliOpts, Box<dyn std::error::Error>> {
         usbpcap_addr: None,
         record_path: None,
         record_max_mb: DEFAULT_RECORD_MAX_BYTES / (1024 * 1024),
+        record_mode: RecordMode::AutoRoll,
     };
 
     let mut args = env::args().skip(1).peekable();
@@ -277,6 +293,8 @@ fn parse_cli_opts() -> Result<CliOpts, Box<dyn std::error::Error>> {
             "--record-max-mb" => {
                 opts.record_max_mb = next_val(&mut args, "--record-max-mb")?.parse()?
             }
+            "--record-append" => opts.record_mode = RecordMode::Append,
+            "--record-overwrite" => opts.record_mode = RecordMode::Overwrite,
             "--usbpcap-dev" => {
                 opts.usbpcap_addr = Some(next_val(&mut args, "--usbpcap-dev")?.parse()?)
             }
@@ -352,8 +370,12 @@ fn print_help() {
     println!(
         "  --usbpcap-dev <ADDR>    Filter live USBPcap capture to a single USB device address"
     );
-    println!("  --record <PATH>         Save all bidirectional MIDI/SysEx frames to JSONL file");
-    println!("  --record-max-mb <MB>    Max capture file size in MiB (default 64)");
+    println!(
+        "  --record <PATH>         Save all bidirectional MIDI/SysEx frames to JSONL (auto-rolls if exists)"
+    );
+    println!("  --record-append         Append to existing JSONL capture file instead of rolling");
+    println!("  --record-overwrite      Overwrite existing JSONL capture file explicitly");
+    println!("  --record-max-mb <MB>    Max capture file size in MiB (default 512, 0 = unlimited)");
 }
 
 fn generate_ephemeral_token() -> StrBuf {
