@@ -5,8 +5,8 @@ import type { WasmClient } from "../engine/wasmClient";
 import { DEMO_AMP_SPEC_TOML, DEMO_PEDAL_SPEC_TOML } from "../presets/demoSpec";
 import type { DevSnap, MidiSpec, ParamSpec, RouteRule } from "../types/protocol";
 import { getSpecDev } from "../types/protocol";
-import { arrLen, mapEntries } from "../utils/platform";
-import { ActionBtn, RangeInput, SelectInput, TextAreaInput } from "./FormPrimitives";
+import { arrLen, downloadTextFile, mapEntries, readFileAsText } from "../utils/platform";
+import { ActionBtn, FilePickBtn, RangeInput, SelectInput, TextAreaInput } from "./FormPrimitives";
 
 function paramBounds(param: ParamSpec): { min: number; max: number } {
   const scale = param.scale;
@@ -20,17 +20,38 @@ function paramBounds(param: ParamSpec): { min: number; max: number } {
   return { min: 0, max: last === undefined ? 0 : last.raw };
 }
 
+function formatParamReadout(param: ParamSpec, rawVal: number, physVal: number | undefined): string {
+  const scale = param.scale;
+  if (scale.kind === "Toggle") {
+    return rawVal === scale.on_raw ? "ON" : "OFF";
+  }
+  if (scale.kind === "Enum") {
+    const opt = scale.options.find((item) => item.raw === rawVal);
+    return opt === undefined ? `${rawVal}` : opt.label;
+  }
+  if (physVal === undefined) {
+    return `${rawVal}`;
+  }
+  const suffix = scale.unit === "" ? "" : ` ${scale.unit}`;
+  return `${physVal.toFixed(1)}${suffix} (${rawVal})`;
+}
+
 export function ConsoleAndRouter(props: {
   wasm: WasmClient;
   specs: readonly MidiSpec[];
   snaps: readonly DevSnap[];
   routes: readonly RouteRule[];
+  savedSpecs: Record<string, string>;
   pendingCnt: number;
   tomlDraft: string;
   onTomlDraftChange: (toml: string) => void;
   onLoadToml: (toml: string) => void;
+  onSaveSpec: (devId: string, toml: string) => void;
+  onDeleteSavedSpec: (devId: string) => void;
+  onRequestSnapshot: (devId: string) => void;
   onParamChange: (devId: string, paramId: string, rawVal: number) => void;
   onAddRoute: (rule: RouteRule) => void;
+  onRemoveRoute: (idx: number) => void;
 }): ReactElement {
   const [srcDevId, setSrcDevId] = useState<string>("foot-pedal-v1");
   const [srcParamId, setSrcParamId] = useState<string>("pedal.exp1");
@@ -38,13 +59,10 @@ export function ConsoleAndRouter(props: {
   const [dstParamId, setDstParamId] = useState<string>("amp.drive");
   const [invertRoute, setInvertRoute] = useState<boolean>(false);
 
-  const findRaw = (devId: string, paramId: string): number => {
-    const snap = props.snaps.find((item) => item.dev_id === devId);
-    if (snap === undefined) {
-      return 0;
-    }
-    return snap.param_raw[paramId] ?? 0;
-  };
+  const findSnap = (devId: string): DevSnap | undefined =>
+    props.snaps.find((item) => item.dev_id === devId);
+
+  const savedEntries = mapEntries(props.savedSpecs);
 
   return (
     <section className="panel-grid">
@@ -54,8 +72,40 @@ export function ConsoleAndRouter(props: {
           <span className="badge">Pending Slots: {props.pendingCnt}</span>
         </div>
         <div className="row-gap">
+          <FilePickBtn
+            accept=".toml,.txt"
+            label="Import .midispec.toml"
+            onFile={(file): void => {
+              void readFileAsText(file).then((text): void => {
+                props.onTomlDraftChange(text);
+                props.onLoadToml(text);
+              });
+            }}
+          />
           <ActionBtn
             className="btn btn-primary"
+            label="Load TOML Below"
+            title="Parse and register TOML editor text"
+            onClick={(): void => props.onLoadToml(props.tomlDraft)}
+          />
+          <ActionBtn
+            className="btn btn-secondary"
+            label="Save Draft to Library"
+            title="Save TOML editor text in browser storage"
+            onClick={(): void => {
+              const firstSpec = props.specs[0];
+              const id = firstSpec === undefined ? "custom-dev" : getSpecDev(firstSpec).id;
+              props.onSaveSpec(id, props.tomlDraft);
+            }}
+          />
+          <ActionBtn
+            className="btn btn-secondary"
+            label="Download TOML"
+            title="Download active TOML draft"
+            onClick={(): void => downloadTextFile("device.midispec.toml", props.tomlDraft)}
+          />
+          <ActionBtn
+            className="btn btn-secondary"
             label="Load Demo Amp + Pedal"
             title="Load built-in demo specifications"
             onClick={(): void => {
@@ -63,17 +113,36 @@ export function ConsoleAndRouter(props: {
               props.onLoadToml(DEMO_PEDAL_SPEC_TOML);
             }}
           />
-          <ActionBtn
-            className="btn btn-secondary"
-            label="Load TOML Below"
-            title="Parse and register TOML editor text"
-            onClick={(): void => props.onLoadToml(props.tomlDraft)}
-          />
         </div>
+
+        {arrLen(savedEntries) > 0 && (
+          <div className="cluster-list">
+            {savedEntries.map(([devId, toml]) => (
+              <div key={devId} className="saved-chip">
+                <ActionBtn
+                  className="btn btn-secondary"
+                  label={`Load: ${devId}`}
+                  title="Load saved spec from local library"
+                  onClick={(): void => {
+                    props.onTomlDraftChange(toml);
+                    props.onLoadToml(toml);
+                  }}
+                />
+                <ActionBtn
+                  className="btn btn-danger"
+                  label="x"
+                  title="Delete from local library"
+                  onClick={(): void => props.onDeleteSavedSpec(devId)}
+                />
+              </div>
+            ))}
+          </div>
+        )}
+
         <div className="top-gap">
           <TextAreaInput
             currVal={props.tomlDraft}
-            rows={6}
+            rows={5}
             placeholder="Paste .midispec.toml here"
             onValChange={props.onTomlDraftChange}
           />
@@ -82,6 +151,7 @@ export function ConsoleAndRouter(props: {
 
       {props.specs.map((spec) => {
         const dev = getSpecDev(spec);
+        const snap = findSnap(dev.id);
         const groups: Record<string, ParamSpec[]> = {};
         for (const param of spec.parameters) {
           const list = groups[param.group] ?? [];
@@ -91,23 +161,34 @@ export function ConsoleAndRouter(props: {
         return (
           <div key={dev.id} className="card">
             <div className="card-head">
-              <h3>{dev.name}</h3>
-              <span className="muted">
-                {dev.id} | pacing {dev.min_frame_interval_ms} ms
-              </span>
+              <div>
+                <h3>{dev.name}</h3>
+                <span className="muted">
+                  {dev.id} | pacing {dev.min_frame_interval_ms} ms
+                </span>
+              </div>
+              <ActionBtn
+                className="btn btn-secondary"
+                label="Sync Patch Snapshot"
+                title="Send configured patch dump request frame to hardware"
+                onClick={(): void => props.onRequestSnapshot(dev.id)}
+              />
             </div>
             {mapEntries(groups).map(([grpName, list]) => (
               <div key={grpName} className="param-group">
                 <h4>{grpName}</h4>
                 <div className="param-grid">
                   {list.map((param) => {
-                    const currRaw = findRaw(dev.id, param.id);
+                    const currRaw = snap?.param_raw[param.id] ?? 0;
+                    const currPhys = snap?.param_phys[param.id];
                     const bounds = paramBounds(param);
                     return (
                       <div key={param.id} className="param-card">
                         <div className="param-label">
                           <span>{param.label}</span>
-                          <span className="mono">{currRaw}</span>
+                          <span className="mono">
+                            {formatParamReadout(param, currRaw, currPhys)}
+                          </span>
                         </div>
                         {param.scale.kind === "Toggle" ? (
                           <ActionBtn
@@ -182,7 +263,7 @@ export function ConsoleAndRouter(props: {
             )}
             onValChange={setSrcParamId}
           />
-          <span className="muted">→</span>
+          <span className="muted">-&gt;</span>
           <SelectInput
             currVal={dstDevId}
             opts={props.specs.map((spec) => {
@@ -223,13 +304,21 @@ export function ConsoleAndRouter(props: {
           />
         </div>
         <div className="top-gap">
-          {props.routes.map((rule) => (
+          {props.routes.map((rule, idx) => (
             <div
-              key={`${rule.src_dev_id}:${rule.src_param_id}->${rule.dst_dev_id}:${rule.dst_param_id}`}
+              key={`${rule.src_dev_id}:${rule.src_param_id}->${rule.dst_dev_id}:${rule.dst_param_id}:${rule.invert ? "inv" : "dir"}`}
               className="route-row"
             >
-              {rule.src_dev_id}.{rule.src_param_id} → {rule.dst_dev_id}.{rule.dst_param_id}{" "}
-              {rule.invert ? "(inv)" : ""}
+              <span>
+                {rule.src_dev_id}.{rule.src_param_id} -&gt; {rule.dst_dev_id}.{rule.dst_param_id}{" "}
+                {rule.invert ? "(inv)" : ""}
+              </span>
+              <ActionBtn
+                className="btn btn-danger"
+                label="Remove"
+                title="Delete route"
+                onClick={(): void => props.onRemoveRoute(idx)}
+              />
             </div>
           ))}
         </div>

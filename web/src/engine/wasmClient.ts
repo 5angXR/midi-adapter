@@ -4,6 +4,7 @@ import type {
   InferredParamDto,
   IntegritySpec,
   QuietFrameDto,
+  ScaleSpec,
   StreamTransform,
   WasmResp,
 } from "../types/protocol";
@@ -235,6 +236,45 @@ export class WasmClient {
       inferred: args.inferred,
       min_val: args.minVal,
       max_val: args.maxVal,
+    });
+  }
+
+  public removeRoute(idx: number): WasmResp {
+    return this.execRaw({ op: "remove_route", idx });
+  }
+
+  public requestSnapshot(devId: string): WasmResp {
+    return this.execRaw({ op: "request_snapshot", dev_id: devId });
+  }
+
+  public mergeLearnedParam(args: {
+    existingToml: string | null;
+    devId: string;
+    devName: string;
+    sampleFrame: readonly number[];
+    payloadSpan: FrameSpan;
+    integrity: IntegritySpec;
+    paramId: string;
+    paramLabel: string;
+    paramGroup: string;
+    scale: ScaleSpec;
+    inferred: InferredParamDto;
+    isSnapshot: boolean;
+  }): WasmResp {
+    return this.execRaw({
+      op: "merge_learned_param",
+      existing_toml: args.existingToml,
+      dev_id: args.devId,
+      dev_name: args.devName,
+      sample_frame: args.sampleFrame,
+      payload_span: args.payloadSpan,
+      integrity: args.integrity,
+      param_id: args.paramId,
+      param_label: args.paramLabel,
+      param_group: args.paramGroup,
+      scale: args.scale,
+      inferred: args.inferred,
+      is_snapshot: args.isSnapshot,
     });
   }
 

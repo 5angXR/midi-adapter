@@ -3,7 +3,7 @@ use std::string::String as StrBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use adapter_core::{MidiSpec, parse_hex_bytes, parse_pcap_usb_midi};
+use adapter_core::{MidiSpec, MidiStreamParser, ParserCfg, parse_hex_bytes, parse_pcap_usb_midi};
 use adapter_router::{RouteRule, RouterEngine};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::to_string as to_json_str;
@@ -39,6 +39,11 @@ impl BridgeHandle {
         self.local_addr
     }
 
+    /// Returns a receiver watching for bridge shutdown.
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
     /// Signals background server tasks to shut down cleanly.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
@@ -64,12 +69,64 @@ pub async fn start_bridge_server(
         Arc::clone(&backend),
         shutdown_rx.clone(),
     );
+    spawn_inbound_router_loop(
+        Arc::clone(&router),
+        Arc::clone(&backend),
+        Arc::clone(&plugin_host),
+        shutdown_rx.clone(),
+    );
     spawn_accept_loop(listener, cfg, backend, router, plugin_host, shutdown_rx);
 
     Ok(BridgeHandle {
         local_addr,
         shutdown_tx,
     })
+}
+
+fn spawn_inbound_router_loop(
+    router: Arc<Mutex<RouterEngine>>,
+    backend: Arc<dyn MidiPortBackend>,
+    plugin_host: Arc<WasmiPluginHost>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let mut tap_rx = backend.subscribe_taps();
+        let mut parser = MidiStreamParser::new(ParserCfg {
+            cc14_msb_mask: 0,
+            enable_nrpn: true,
+            nrpn_14bit: true,
+            chunk_rules: Vec::new(),
+        });
+        loop {
+            tokio::select! {
+                tap_res = tap_rx.recv() => {
+                    let Ok(tap) = tap_res else {
+                        continue;
+                    };
+                    if tap.dir != WireDir::DevToHost {
+                        continue;
+                    }
+                    let frames = parser.feed(&tap.bytes);
+                    if frames.is_empty() {
+                        continue;
+                    }
+                    let mut guard = router.lock().await;
+                    let dev_ids: Vec<StrBuf> =
+                        guard.snapshots().into_iter().map(|snap| snap.dev_id).collect();
+                    for frame in &frames {
+                        for dev_id in &dev_ids {
+                            let _ = guard.on_inbound_frame(dev_id, frame, plugin_host.as_ref());
+                        }
+                    }
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn spawn_pacing_loop(
@@ -174,12 +231,7 @@ async fn handle_ws_client(
                     break;
                 };
                 if let WsMsg::Text(text) = msg {
-                    let evt = dispatch_cmd(
-                        &text,
-                        &backend,
-                        &router,
-                        &plugin_host,
-                    ).await;
+                    let evt = dispatch_cmd(&text, &backend, &router, &plugin_host).await;
                     let json = to_json_str(&evt)?;
                     if sink.send(WsMsg::Text(json.into())).await.is_err() {
                         break;
@@ -255,25 +307,24 @@ async fn dispatch_cmd(
     };
     match cmd {
         ClientCmd::Ping => ServerEvt::Pong,
-        ClientCmd::GetState => {
-            let guard = router.lock().await;
-            ServerEvt::StateSnap {
-                devs: guard.snapshots(),
-                routes: guard.routes().to_vec(),
-            }
-        }
+        ClientCmd::GetState => state_snap_evt(router).await,
+        ClientCmd::ListPorts => ServerEvt::PortList(backend.list_ports()),
+        ClientCmd::ConnectPorts { cfg } => match backend.connect_ports(&cfg) {
+            Ok(list) => ServerEvt::PortList(list),
+            Err(err) => err_evt(format!("{err}")),
+        },
+        ClientCmd::DisconnectPorts => match backend.disconnect_ports() {
+            Ok(list) => ServerEvt::PortList(list),
+            Err(err) => err_evt(format!("{err}")),
+        },
         ClientCmd::LoadSpec { toml } => match MidiSpec::from_toml(&toml) {
             Ok(spec) => {
                 let mut guard = router.lock().await;
                 guard.register_dev(spec);
-                ServerEvt::StateSnap {
-                    devs: guard.snapshots(),
-                    routes: guard.routes().to_vec(),
-                }
+                drop(guard);
+                state_snap_evt(router).await
             }
-            Err(err) => ServerEvt::ErrEvt {
-                detail: format!("{err}"),
-            },
+            Err(err) => err_evt(format!("{err}")),
         },
         ClientCmd::SetParam {
             dev_id,
@@ -287,9 +338,7 @@ async fn dispatch_cmd(
                     param_id,
                     raw_val,
                 },
-                Err(err) => ServerEvt::ErrEvt {
-                    detail: format!("{err}"),
-                },
+                Err(err) => err_evt(format!("{err}")),
             }
         }
         ClientCmd::AddRoute {
@@ -308,62 +357,75 @@ async fn dispatch_cmd(
                 invert,
             };
             match guard.add_route(rule) {
-                Ok(()) => ServerEvt::StateSnap {
-                    devs: guard.snapshots(),
-                    routes: guard.routes().to_vec(),
-                },
-                Err(err) => ServerEvt::ErrEvt {
-                    detail: format!("{err}"),
-                },
+                Ok(()) => {
+                    drop(guard);
+                    state_snap_evt(router).await
+                }
+                Err(err) => err_evt(format!("{err}")),
             }
         }
-        ClientCmd::ReplayWire { dir, hex } => match parse_hex_bytes(&hex) {
-            Ok(bytes) => {
-                let send_res = match dir {
-                    WireDir::HostToDev | WireDir::RouterOut => {
-                        backend.send_to_dev("replay", &bytes)
-                    }
-                    WireDir::DevToHost => backend.send_to_host(&bytes),
+        ClientCmd::RemoveRoute { idx } => {
+            let mut guard = router.lock().await;
+            let _ = guard.remove_route(idx);
+            drop(guard);
+            state_snap_evt(router).await
+        }
+        ClientCmd::ReplayWire { dir, hex } => handle_replay(backend, dir, &hex),
+        ClientCmd::IngestPcapHex { hex } => handle_ingest_pcap(backend, &hex),
+    }
+}
+
+async fn state_snap_evt(router: &Arc<Mutex<RouterEngine>>) -> ServerEvt {
+    let guard = router.lock().await;
+    ServerEvt::StateSnap {
+        devs: guard.snapshots(),
+        routes: guard.routes().to_vec(),
+    }
+}
+
+fn err_evt(detail: StrBuf) -> ServerEvt {
+    ServerEvt::ErrEvt { detail }
+}
+
+fn handle_replay(backend: &Arc<dyn MidiPortBackend>, dir: WireDir, hex: &str) -> ServerEvt {
+    let bytes = match parse_hex_bytes(hex) {
+        Ok(parsed) => parsed,
+        Err(err) => return err_evt(format!("{err}")),
+    };
+    let send_res = match dir {
+        WireDir::HostToDev | WireDir::RouterOut => backend.send_to_dev("replay", &bytes),
+        WireDir::DevToHost => backend.send_to_host(&bytes),
+    };
+    backend.emit_tap(TapEvt {
+        dir,
+        cable: 0,
+        ts_us: now_us(),
+        bytes,
+    });
+    match send_res {
+        Ok(()) => ServerEvt::Pong,
+        Err(err) => err_evt(format!("{err}")),
+    }
+}
+
+fn handle_ingest_pcap(backend: &Arc<dyn MidiPortBackend>, hex: &str) -> ServerEvt {
+    match parse_hex_bytes(hex).and_then(|bytes| parse_pcap_usb_midi(&bytes)) {
+        Ok((_fmt, evts)) => {
+            let frame_cnt = evts.len();
+            for evt in evts {
+                let dir = match evt.dir {
+                    adapter_core::UsbDir::HostToDev => WireDir::HostToDev,
+                    adapter_core::UsbDir::DevToHost => WireDir::DevToHost,
                 };
                 backend.emit_tap(TapEvt {
                     dir,
-                    cable: 0,
-                    ts_us: now_us(),
-                    bytes,
+                    cable: evt.cable,
+                    ts_us: evt.ts_us,
+                    bytes: evt.bytes,
                 });
-                match send_res {
-                    Ok(()) => ServerEvt::Pong,
-                    Err(err) => ServerEvt::ErrEvt {
-                        detail: format!("{err}"),
-                    },
-                }
             }
-            Err(err) => ServerEvt::ErrEvt {
-                detail: format!("{err}"),
-            },
-        },
-        ClientCmd::IngestPcapHex { hex } => {
-            match parse_hex_bytes(&hex).and_then(|bytes| parse_pcap_usb_midi(&bytes)) {
-                Ok((_fmt, evts)) => {
-                    let frame_cnt = evts.len();
-                    for evt in evts {
-                        let dir = match evt.dir {
-                            adapter_core::UsbDir::HostToDev => WireDir::HostToDev,
-                            adapter_core::UsbDir::DevToHost => WireDir::DevToHost,
-                        };
-                        backend.emit_tap(TapEvt {
-                            dir,
-                            cable: evt.cable,
-                            ts_us: evt.ts_us,
-                            bytes: evt.bytes,
-                        });
-                    }
-                    ServerEvt::PcapIngested { frame_cnt }
-                }
-                Err(err) => ServerEvt::ErrEvt {
-                    detail: format!("{err}"),
-                },
-            }
+            ServerEvt::PcapIngested { frame_cnt }
         }
+        Err(err) => err_evt(format!("{err}")),
     }
 }

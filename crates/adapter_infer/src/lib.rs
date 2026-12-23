@@ -14,8 +14,8 @@ pub use baseline::{
     BackgroundMask, FrameCluster, TimestampedFrame, cluster_active_frames, learn_quiet_mask,
 };
 pub use causal::{
-    InferredParam, SynthSpecArgs, build_midpoint_replay, infer_monotonic_sweep,
-    infer_snapshot_diff, infer_switch_toggle, synthesize_midispec,
+    InferredParam, MergeParamArgs, SynthSpecArgs, build_midpoint_replay, infer_monotonic_sweep,
+    infer_snapshot_diff, infer_switch_toggle, merge_learned_param, synthesize_midispec,
 };
 pub use error::InferError;
 pub use profile::{ColProfile, ColRole, profile_cluster};

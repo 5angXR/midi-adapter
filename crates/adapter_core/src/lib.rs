@@ -22,7 +22,10 @@ pub use framing::{
     SessionFsm, SessionSpec, encode_logical_frame, parse_hex_bytes,
 };
 pub use lens::{BitLens, EnumOpt, ScaleSpec, phys_to_raw, raw_to_phys, read_bits, write_bits};
-pub use pcap::{CapturedMidiEvt, PcapFormat, UsbDir, UsbMidiReassembler, parse_pcap_usb_midi};
+pub use pcap::{
+    CapturedMidiEvt, PcapFormat, StreamingPcapReader, UsbDir, UsbMidiReassembler,
+    parse_pcap_usb_midi,
+};
 pub use spec::{
     ChunkingSpec, DevMeta, EnvelopeSpec, MidiSpec, ParamBinding, ParamSpec, SysExBinding,
 };

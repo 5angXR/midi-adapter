@@ -263,3 +263,24 @@ export interface BinWsEvt {
   tsUs: number;
   bytes: Uint8Array;
 }
+
+export interface MidiPortListDto {
+  inputs: readonly string[];
+  outputs: readonly string[];
+  active_desc: string;
+}
+
+export interface PortConnectCfg {
+  hw_in: string | null;
+  hw_out: string | null;
+  host_in: string | null;
+  host_out: string | null;
+}
+
+export type BridgeServerEvt =
+  | { type: "pong" }
+  | ({ type: "port_list" } & MidiPortListDto)
+  | { type: "state_snap"; devs: readonly DevSnap[]; routes: readonly RouteRule[] }
+  | { type: "param_changed"; dev_id: string; param_id: string; raw_val: number }
+  | { type: "pcap_ingested"; frame_cnt: number }
+  | { type: "err_evt"; detail: string };

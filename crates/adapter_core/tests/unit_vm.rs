@@ -3,9 +3,10 @@ use std::string::String as StrBuf;
 use adapter_core::{
     AutoAckSpec, BitLens, BitOrder, CoreError, Endian, EnumOpt, IntegrityAlgebra, IntegrityCodec,
     LogicalFrame, MidiSpec, MidiStreamParser, NoopPluginHost, OnConnectStep, ParserCfg, PluginHost,
-    ScaleSpec, SessionFsm, SessionSpec, StreamTransform, UsbDir, decode_integrity_bytes,
-    encode_integrity_bytes, encode_logical_frame, eval_integrity, parse_pcap_usb_midi, phys_to_raw,
-    raw_to_phys, unpack_chain, unpack_group_split, unpack_msb_block,
+    ScaleSpec, SessionFsm, SessionSpec, StreamTransform, StreamingPcapReader, UsbDir,
+    decode_integrity_bytes, encode_integrity_bytes, encode_logical_frame, eval_integrity,
+    parse_pcap_usb_midi, phys_to_raw, raw_to_phys, unpack_chain, unpack_group_split,
+    unpack_msb_block,
 };
 
 struct XorPluginHost;
@@ -414,6 +415,21 @@ fn pcap_usbpcap_and_usbmon_parse() {
     assert_eq!(evts2[0].dir, UsbDir::DevToHost);
     assert_eq!(evts2[0].ts_us, 500);
     assert_eq!(evts2[0].bytes, vec![0xB0, 0x07, 0x40]);
+
+    // Streaming incremental reader yields exact same frames when fed 1 byte at a time.
+    let mut stream_classic = StreamingPcapReader::new();
+    let mut streamed_evts = Vec::new();
+    for byte in &pcap {
+        streamed_evts.extend(stream_classic.push(&[*byte]).unwrap());
+    }
+    assert_eq!(streamed_evts, evts);
+
+    let mut stream_ng = StreamingPcapReader::new();
+    let mut streamed_ng_evts = Vec::new();
+    for chunk in ng.chunks(7) {
+        streamed_ng_evts.extend(stream_ng.push(chunk).unwrap());
+    }
+    assert_eq!(streamed_ng_evts, evts2);
 }
 
 #[test]

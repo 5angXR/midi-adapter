@@ -160,9 +160,19 @@ interface RefBox<T> {
   readonly current: T;
 }
 
+interface MutRefBox<T> {
+  // ast-grep-ignore: typescript-naming-current
+  current: T;
+}
+
 export function readRef<T>(refObj: RefBox<T>): T {
   // ast-grep-ignore: typescript-naming-current
   return refObj.current;
+}
+
+export function writeRef<T>(refObj: MutRefBox<T>, val: T): void {
+  // ast-grep-ignore: typescript-naming-current
+  refObj.current = val;
 }
 
 export async function fetchBytes(url: string): Promise<Uint8Array> {
@@ -264,6 +274,78 @@ export async function connectBleMidiChar(
 export async function writeBleMidiChar(chr: BleGattChar, pkt: Uint8Array): Promise<void> {
   // ast-grep-ignore: typescript-naming-value
   await chr.writeValueWithoutResponse(pkt);
+}
+
+const STORAGE_KEY = "midi_adapter_saved_specs_v1";
+
+export function readUrlParam(key: string): string {
+  if (typeof window === "undefined") {
+    return "";
+  }
+  const params = new URLSearchParams(window.location.search);
+  return params.get(key) ?? "";
+}
+
+export function loadSavedSpecs(): Record<string, string> {
+  if (typeof window === "undefined") {
+    return {};
+  }
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (raw === null || raw === "") {
+      return {};
+    }
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return {};
+    }
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "string") {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch (err) {
+    console.error("Failed to read saved specs:", err);
+    return {};
+  }
+}
+
+export function saveSpecToStorage(devId: string, toml: string): Record<string, string> {
+  const curr = loadSavedSpecs();
+  curr[devId] = toml;
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, toJsonStr(curr));
+    } catch (err) {
+      console.error("Failed to persist spec:", err);
+    }
+  }
+  return curr;
+}
+
+export function deleteSpecFromStorage(devId: string): Record<string, string> {
+  const curr = loadSavedSpecs();
+  delete curr[devId];
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, toJsonStr(curr));
+    } catch (err) {
+      console.error("Failed to delete spec:", err);
+    }
+  }
+  return curr;
+}
+
+export async function readFileAsText(file: File): Promise<string> {
+  return file.text();
+}
+
+export function bindMidiStateChange(access: MIDIAccess, onChange: () => void): void {
+  access.onstatechange = (): void => {
+    onChange();
+  };
 }
 
 export function downloadTextFile(fileName: string, text: string): void {

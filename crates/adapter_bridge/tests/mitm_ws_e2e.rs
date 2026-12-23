@@ -4,12 +4,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use adapter_bridge::{
-    BridgeCfg, BridgeError, ClientCmd, LoopbackMitmBackend, MidiPortBackend, ServerEvt,
-    WasmiPluginHost, WireDir, decode_bin_ws_frame, start_bridge_server,
+    BridgeCfg, BridgeError, ClientCmd, LoopbackMitmBackend, MidiPortBackend, PortConnectCfg,
+    ServerEvt, WasmiPluginHost, WireDir, decode_bin_ws_frame, pump_pcap_stream,
+    start_bridge_server, start_static_web_server,
 };
 use adapter_core::PluginHost;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::to_string as to_json_str;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -255,4 +258,137 @@ fn wasmi_plugin_host_roundtrips_real_wasm_module() {
     assert_eq!(packed, vec![0x12 ^ 0x55, 0x34]);
     let unpacked = host.unpack_hook(42, &packed).unwrap();
     assert_eq!(unpacked, vec![0x12, 0x34]);
+}
+
+#[tokio::test]
+async fn ws_port_controls_and_live_pcap_pipe_stream() {
+    let backend = Arc::new(LoopbackMitmBackend::new());
+    let cfg = BridgeCfg {
+        bind_addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        auth_token: StrBuf::from("pipe-tok"),
+        allowed_origins: vec![StrBuf::from("http://127.0.0.1:5173")],
+    };
+    let backend_dyn: Arc<dyn MidiPortBackend> = backend.clone();
+    let handle = start_bridge_server(cfg, Arc::clone(&backend_dyn))
+        .await
+        .unwrap();
+    let addr = handle.local_addr();
+
+    let mut req = format!("ws://{addr}/?token=pipe-tok")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("Origin", HdrVal::from_static("http://127.0.0.1:5173"));
+    let (ws, _resp) = connect_async(req).await.unwrap();
+    let (mut sink, mut source) = ws.split();
+
+    // ListPorts and ConnectPorts roundtrip.
+    sink.send(WsMsg::Text(
+        to_json_str(&ClientCmd::ListPorts).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+    let txt1 = match source.next().await.unwrap().unwrap() {
+        WsMsg::Text(txt) => txt,
+        other => panic!("expected text port list, got {other:?}"),
+    };
+    let evt1: ServerEvt = serde_json::from_str(&txt1).unwrap();
+    assert!(matches!(evt1, ServerEvt::PortList(_)));
+
+    let conn_cmd = ClientCmd::ConnectPorts {
+        cfg: PortConnectCfg {
+            hw_in: Some(StrBuf::from("loopback-hw-in")),
+            hw_out: Some(StrBuf::from("loopback-hw-out")),
+            host_in: None,
+            host_out: None,
+        },
+    };
+    sink.send(WsMsg::Text(to_json_str(&conn_cmd).unwrap().into()))
+        .await
+        .unwrap();
+    let txt2 = match source.next().await.unwrap().unwrap() {
+        WsMsg::Text(txt) => txt,
+        other => panic!("expected text port list, got {other:?}"),
+    };
+    assert!(txt2.contains("loopback-hw-in"));
+
+    // Stream a USBPCAP capture in small chunks over duplex pipe and observe live binary WS frame.
+    let (mut writer, reader) = tokio::io::duplex(64);
+    let sd_rx = handle.subscribe_shutdown();
+    let pump_task = tokio::spawn(pump_pcap_stream(reader, backend_dyn, sd_rx));
+
+    let pcap: [u8; 75] = [
+        0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 249, 0, 0, 0,
+        1, 0, 0, 0, 250, 0, 0, 0, 35, 0, 0, 0, 35, 0, 0, 0, 27, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 8, 0, 0, 0, 0x04, 0xf0, 0x7e, 0x7f, 0x07, 0x06, 0x01, 0xf7,
+    ];
+    for chunk in pcap.chunks(11) {
+        writer.write_all(chunk).await.unwrap();
+    }
+    drop(writer);
+    let pumped_cnt = pump_task.await.unwrap().unwrap();
+    assert_eq!(pumped_cnt, 1);
+
+    let bin = tokio::time::timeout(Duration::from_millis(200), source.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let WsMsg::Binary(raw) = bin else {
+        panic!("expected binary WS frame from live pcap pipe");
+    };
+    let parsed = decode_bin_ws_frame(&raw).unwrap();
+    assert_eq!(parsed.dir, WireDir::HostToDev);
+    assert_eq!(parsed.midi, vec![0xF0, 0x7E, 0x7F, 0x06, 0x01, 0xF7]);
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn static_web_server_serves_index_and_blocks_traversal() {
+    let tmp_dir = std::env::temp_dir().join(format!("midi_adapter_web_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(tmp_dir.join("index.html"), b"<html>ok</html>").unwrap();
+
+    let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+    // Reject non-loopback bind.
+    let bad = start_static_web_server(
+        "0.0.0.0:0".parse::<SocketAddr>().unwrap(),
+        tmp_dir.clone(),
+        sd_rx.clone(),
+    )
+    .await;
+    assert!(matches!(bad, Err(BridgeError::NonLoopbackBind(_))));
+
+    let addr = start_static_web_server(
+        "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        tmp_dir.clone(),
+        sd_rx,
+    )
+    .await
+    .unwrap();
+
+    // Valid GET / returns 200 OK.
+    let mut s1 = TcpStream::connect(addr).await.unwrap();
+    s1.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp1 = Vec::new();
+    s1.read_to_end(&mut resp1).await.unwrap();
+    let text1 = StrBuf::from_utf8_lossy(&resp1);
+    assert!(text1.starts_with("HTTP/1.1 200 OK"));
+    assert!(text1.contains("<html>ok</html>"));
+
+    // Traversal GET /../Cargo.toml returns 403 Forbidden.
+    let mut s2 = TcpStream::connect(addr).await.unwrap();
+    s2.write_all(b"GET /../Cargo.toml HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp2 = Vec::new();
+    s2.read_to_end(&mut resp2).await.unwrap();
+    let text2 = StrBuf::from_utf8_lossy(&resp2);
+    assert!(text2.starts_with("HTTP/1.1 403 Forbidden"));
+
+    let _ = sd_tx.send(true);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

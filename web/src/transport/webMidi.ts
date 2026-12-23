@@ -1,4 +1,4 @@
-import { arrLen, bindMidiInEvt, clearMidiInEvt } from "../utils/platform";
+import { arrLen, bindMidiInEvt, bindMidiStateChange, clearMidiInEvt } from "../utils/platform";
 
 export interface WebMidiPorts {
   inputs: readonly { id: string; name: string }[];
@@ -8,17 +8,25 @@ export interface WebMidiPorts {
 export class WebMidiTransport {
   private access: MIDIAccess | null;
   private activeOut: MIDIOutput | null;
+  private devInId: string;
+  private ctrlInId: string;
 
   public constructor() {
     this.access = null;
     this.activeOut = null;
+    this.devInId = "";
+    this.ctrlInId = "";
   }
 
-  public async connect(): Promise<WebMidiPorts> {
+  public async connect(onPortsChanged: (ports: WebMidiPorts) => void): Promise<WebMidiPorts> {
     if (typeof navigator === "undefined" || typeof navigator.requestMIDIAccess !== "function") {
       throw new Error("WebMIDI API unavailable in this browser");
     }
-    this.access = await navigator.requestMIDIAccess({ sysex: true });
+    const access = await navigator.requestMIDIAccess({ sysex: true });
+    this.access = access;
+    bindMidiStateChange(access, (): void => {
+      onPortsChanged(this.listPorts());
+    });
     return this.listPorts();
   }
 
@@ -37,18 +45,34 @@ export class WebMidiTransport {
     return { inputs, outputs };
   }
 
-  public bindPorts(inId: string, outId: string, onInbound: (bytes: Uint8Array) => void): void {
+  public bindPorts(
+    devInId: string,
+    devOutId: string,
+    ctrlInId: string,
+    onDevIn: (bytes: Uint8Array) => void,
+    onCtrlIn: (bytes: Uint8Array) => void,
+  ): void {
     if (this.access === null) {
       throw new Error("WebMIDI not connected");
     }
+    this.devInId = devInId;
+    this.ctrlInId = ctrlInId;
     this.access.inputs.forEach((port) => {
       clearMidiInEvt(port);
     });
-    const inPort = this.access.inputs.get(inId);
-    if (inPort !== undefined) {
-      bindMidiInEvt(inPort, onInbound);
+    if (this.devInId !== "") {
+      const devPort = this.access.inputs.get(this.devInId);
+      if (devPort !== undefined) {
+        bindMidiInEvt(devPort, onDevIn);
+      }
     }
-    this.activeOut = this.access.outputs.get(outId) ?? null;
+    if (this.ctrlInId !== "" && this.ctrlInId !== this.devInId) {
+      const ctrlPort = this.access.inputs.get(this.ctrlInId);
+      if (ctrlPort !== undefined) {
+        bindMidiInEvt(ctrlPort, onCtrlIn);
+      }
+    }
+    this.activeOut = devOutId !== "" ? (this.access.outputs.get(devOutId) ?? null) : null;
   }
 
   public send(bytes: Uint8Array): void {

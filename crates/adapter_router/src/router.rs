@@ -85,6 +85,26 @@ impl RouterEngine {
         Ok(())
     }
 
+    /// Removes a routing rule by index, returning `true` if removed.
+    pub fn remove_route(&mut self, idx: usize) -> bool {
+        if idx < self.routes.len() {
+            self.routes.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes a registered device and any routes referencing it.
+    pub fn remove_dev(&mut self, dev_id: &str) -> bool {
+        let removed = self.devs.remove(dev_id).is_some();
+        if removed {
+            self.routes
+                .retain(|rule| rule.src_dev_id != dev_id && rule.dst_dev_id != dev_id);
+        }
+        removed
+    }
+
     /// Returns all currently registered routing rules.
     pub fn routes(&self) -> &[RouteRule] {
         &self.routes

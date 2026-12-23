@@ -234,4 +234,102 @@ write_lens = { bit_offset = 8, bit_width = 8, signed = false, endian = "Little" 
       }
     }
   });
+
+  it("merges multiple learned parameters into one spec and removes routes", async () => {
+    const wasm = await loadRealWasm();
+    const sample = [0xf0, 0x00, 0x21, 0x45, 0x12, 0x00, 0x01, 0x04, 0x00, 0x00, 0x13, 0xf7];
+    const integrity = {
+      domain: "wire" as const,
+      input_span: { start_from_head: 1, end_from_tail: 2 },
+      target_span: { start_from_head: 10, end_from_tail: 1 },
+      codec: "u7_be" as const,
+      alg: {
+        kind: "ModSum" as const,
+        modulus: 128,
+        init: 0,
+        twos_complement: true,
+        out_mask: 127,
+      },
+    };
+    const r1 = wasm.mergeLearnedParam({
+      existingToml: null,
+      devId: "multi-dev",
+      devName: "Multi Dev",
+      sampleFrame: sample,
+      payloadSpan: { start_from_head: 5, end_from_tail: 2 },
+      integrity,
+      paramId: "amp.drive",
+      paramLabel: "Drive",
+      paramGroup: "Amp",
+      scale: {
+        kind: "Linear",
+        raw_min: 0,
+        raw_max: 255,
+        phys_min: 0,
+        phys_max: 10,
+        unit: "",
+      },
+      inferred: {
+        transform: {
+          kind: "MsbBlockPack",
+          data_bytes_per_block: 7,
+          bit_order: "LsbFirst",
+          msb_at_head: true,
+        },
+        lens: { bit_offset: 16, bit_width: 8, signed: false, endian: "Little" },
+        min_val: 0,
+        max_val: 255,
+        score: 110,
+      },
+      isSnapshot: false,
+    });
+    expect(r1.status).toBe("spec_exported");
+    if (r1.status !== "spec_exported") {
+      return;
+    }
+
+    const r2 = wasm.mergeLearnedParam({
+      existingToml: r1.toml,
+      devId: "multi-dev",
+      devName: "Multi Dev",
+      sampleFrame: sample,
+      payloadSpan: { start_from_head: 5, end_from_tail: 2 },
+      integrity,
+      paramId: "amp.boost",
+      paramLabel: "Boost",
+      paramGroup: "Amp",
+      scale: { kind: "Toggle", off_raw: 0, on_raw: 1 },
+      inferred: {
+        transform: {
+          kind: "MsbBlockPack",
+          data_bytes_per_block: 7,
+          bit_order: "LsbFirst",
+          msb_at_head: true,
+        },
+        lens: { bit_offset: 24, bit_width: 1, signed: false, endian: "Little" },
+        min_val: 0,
+        max_val: 1,
+        score: 99,
+      },
+      isSnapshot: false,
+    });
+    expect(r2.status).toBe("spec_exported");
+    if (r2.status !== "spec_exported") {
+      return;
+    }
+
+    const loaded = wasm.loadSpec(r2.toml);
+    expect(loaded.status).toBe("spec_loaded");
+    if (loaded.status === "spec_loaded") {
+      expect(arrLen(loaded.spec.parameters)).toBe(2);
+    }
+
+    const added = wasm.addRoute("multi-dev", "amp.drive", "multi-dev", "amp.boost", false);
+    expect(added.status).toBe("state");
+    const removed = wasm.removeRoute(0);
+    expect(removed.status).toBe("state");
+    if (removed.status === "state") {
+      expect(arrLen(removed.routes)).toBe(0);
+    }
+  });
 });

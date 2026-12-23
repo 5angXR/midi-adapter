@@ -186,4 +186,9 @@ fn any_to_any_route_and_pc_snapshot_resync() {
     let req_out = router.poll_outbound(10);
     assert_eq!(req_out.len(), 1);
     assert_eq!(req_out[0].1, vec![0xF0, 0x00, 0x21, 0x45, 0x11, 0x00, 0xF7]);
+
+    assert!(router.remove_route(0));
+    assert!(router.routes().is_empty());
+    assert!(router.remove_dev("pedal-v1"));
+    assert!(router.dev_spec("pedal-v1").is_none());
 }

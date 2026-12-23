@@ -6,6 +6,7 @@ use adapter_router::{DevSnap, RouteRule};
 use serde::{Deserialize, Serialize};
 
 use crate::error::BridgeError;
+use crate::mitm::{MidiPortList, PortConnectCfg};
 
 /// Binary WebSocket header length: `[dir: u8, cable: u8, ts_us_be: u64]`.
 pub const BIN_WS_HDR_LEN: usize = 10;
@@ -75,6 +76,12 @@ pub fn decode_bin_ws_frame(raw: &[u8]) -> Result<BinWsFrame, BridgeError> {
 pub enum ClientCmd {
     Ping,
     GetState,
+    ListPorts,
+    ConnectPorts {
+        #[serde(flatten)]
+        cfg: PortConnectCfg,
+    },
+    DisconnectPorts,
     LoadSpec {
         toml: StrBuf,
     },
@@ -90,6 +97,9 @@ pub enum ClientCmd {
         dst_param_id: StrBuf,
         invert: bool,
     },
+    RemoveRoute {
+        idx: usize,
+    },
     ReplayWire {
         dir: WireDir,
         hex: StrBuf,
@@ -104,6 +114,7 @@ pub enum ClientCmd {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerEvt {
     Pong,
+    PortList(MidiPortList),
     StateSnap {
         devs: Vec<DevSnap>,
         routes: Vec<RouteRule>,

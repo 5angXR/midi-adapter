@@ -1,5 +1,5 @@
-import type { BinWsEvt, WireDir } from "../types/protocol";
-import { attachWsHandlers, toJsonStr, u8Len } from "../utils/platform";
+import type { BinWsEvt, BridgeServerEvt, PortConnectCfg, WireDir } from "../types/protocol";
+import { attachWsHandlers, bytesToHex, toJsonStr, u8Len } from "../utils/platform";
 
 const BIN_HDR_LEN = 10;
 
@@ -20,7 +20,7 @@ export function decodeBinWsFrame(raw: Uint8Array): BinWsEvt {
 
 export interface BridgeCallbacks {
   onStatus: (status: string) => void;
-  onJson: (rawJson: string) => void;
+  onEvt: (evt: BridgeServerEvt) => void;
   onBin: (evt: BinWsEvt) => void;
 }
 
@@ -38,6 +38,7 @@ export class BridgeWsClient {
     attachWsHandlers(sock, {
       onOpen: (): void => {
         cbs.onStatus("connected");
+        this.listPorts();
       },
       onClose: (): void => {
         cbs.onStatus("disconnected");
@@ -46,7 +47,12 @@ export class BridgeWsClient {
         cbs.onStatus("error");
       },
       onText: (text: string): void => {
-        cbs.onJson(text);
+        try {
+          const parsed = JSON.parse(text) as BridgeServerEvt;
+          cbs.onEvt(parsed);
+        } catch (err) {
+          console.error("Failed to parse bridge JSON:", err);
+        }
       },
       onBin: (bytes: Uint8Array): void => {
         try {
@@ -64,6 +70,26 @@ export class BridgeWsClient {
       return;
     }
     this.sock.send(toJsonStr(cmd));
+  }
+
+  public listPorts(): void {
+    this.sendCmd({ type: "list_ports" });
+  }
+
+  public connectPorts(cfg: PortConnectCfg): void {
+    this.sendCmd({ type: "connect_ports", ...cfg });
+  }
+
+  public disconnectPorts(): void {
+    this.sendCmd({ type: "disconnect_ports" });
+  }
+
+  public removeRoute(idx: number): void {
+    this.sendCmd({ type: "remove_route", idx });
+  }
+
+  public replayWire(dir: WireDir, bytes: Uint8Array): void {
+    this.sendCmd({ type: "replay_wire", dir, hex: bytesToHex(bytes) });
   }
 
   public disconnect(): void {

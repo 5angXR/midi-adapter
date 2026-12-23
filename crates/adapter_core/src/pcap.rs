@@ -363,6 +363,184 @@ fn extract_usbmon_mmap(pkt: &[u8]) -> Option<(UsbDir, &[u8])> {
     Some((dir, &pkt[64..end]))
 }
 
+/// Incremental `#![no_std]` streaming parser for live `USBPcapCMD` / `usbmon` pipes.
+#[derive(Debug, Clone)]
+pub struct StreamingPcapReader {
+    buf: Vec<u8>,
+    mode: StreamMode,
+    reasm: UsbMidiReassembler,
+}
+
+#[derive(Debug, Clone)]
+enum StreamMode {
+    Detect,
+    Classic {
+        is_le: bool,
+        is_nsec: bool,
+        linktype: u32,
+    },
+    Ng {
+        is_le: bool,
+        linktypes: Vec<u32>,
+    },
+}
+
+impl StreamingPcapReader {
+    /// Creates an empty incremental capture stream reader.
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            mode: StreamMode::Detect,
+            reasm: UsbMidiReassembler::new(),
+        }
+    }
+
+    /// Feeds an arbitrary chunk from a live capture pipe and emits ready MIDI frames.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<CapturedMidiEvt>, CoreError> {
+        self.buf.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        if matches!(self.mode, StreamMode::Detect) {
+            if self.buf.len() < 4 {
+                return Ok(out);
+            }
+            let magic = read_u32_le(&self.buf, 0)?;
+            if magic == PCAPNG_SHB {
+                self.mode = StreamMode::Ng {
+                    is_le: true,
+                    linktypes: Vec::new(),
+                };
+            } else {
+                if self.buf.len() < 24 {
+                    return Ok(out);
+                }
+                let (is_le, is_nsec) = match magic {
+                    PCAP_MAGIC_USEC_LE => (true, false),
+                    PCAP_MAGIC_USEC_BE => (false, false),
+                    PCAP_MAGIC_NSEC_LE => (true, true),
+                    PCAP_MAGIC_NSEC_BE => (false, true),
+                    _ => {
+                        return Err(CoreError::PcapParseErr(StrBuf::from(
+                            "unrecognized pcap magic",
+                        )));
+                    }
+                };
+                let linktype = read_u32(&self.buf, 20, is_le)?;
+                self.buf.drain(..24);
+                self.mode = StreamMode::Classic {
+                    is_le,
+                    is_nsec,
+                    linktype,
+                };
+            }
+        }
+        match &mut self.mode {
+            StreamMode::Classic {
+                is_le,
+                is_nsec,
+                linktype,
+            } => drain_classic(
+                &mut self.buf,
+                *is_le,
+                *is_nsec,
+                *linktype,
+                &mut self.reasm,
+                &mut out,
+            )?,
+            StreamMode::Ng { is_le, linktypes } => {
+                drain_pcapng(&mut self.buf, is_le, linktypes, &mut self.reasm, &mut out)?
+            }
+            StreamMode::Detect => {}
+        }
+        Ok(out)
+    }
+}
+
+impl Default for StreamingPcapReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn drain_classic(
+    buf: &mut Vec<u8>,
+    is_le: bool,
+    is_nsec: bool,
+    linktype: u32,
+    reasm: &mut UsbMidiReassembler,
+    out: &mut Vec<CapturedMidiEvt>,
+) -> Result<(), CoreError> {
+    let mut off = 0usize;
+    while buf.len().saturating_sub(off) >= 16 {
+        let ts_sec = u64::from(read_u32(buf, off, is_le)?);
+        let ts_frac = u64::from(read_u32(buf, off + 4, is_le)?);
+        let incl_len = usize::try_from(read_u32(buf, off + 8, is_le)?)
+            .map_err(|_| CoreError::PcapParseErr(StrBuf::from("record overflow")))?;
+        let end = off
+            .checked_add(16)
+            .and_then(|val| val.checked_add(incl_len))
+            .ok_or_else(|| CoreError::PcapParseErr(StrBuf::from("record overflow")))?;
+        if end > buf.len() {
+            break;
+        }
+        let ts_us = if is_nsec {
+            ts_sec.saturating_mul(1_000_000) + ts_frac / 1_000
+        } else {
+            ts_sec.saturating_mul(1_000_000) + ts_frac
+        };
+        if let Some((dir, payload)) = extract_urb_payload(linktype, &buf[off + 16..end]) {
+            reasm.push_usb_payload(dir, ts_us, payload, out);
+        }
+        off = end;
+    }
+    if off > 0 {
+        buf.drain(..off);
+    }
+    Ok(())
+}
+
+fn drain_pcapng(
+    buf: &mut Vec<u8>,
+    is_le: &mut bool,
+    linktypes: &mut Vec<u32>,
+    reasm: &mut UsbMidiReassembler,
+    out: &mut Vec<CapturedMidiEvt>,
+) -> Result<(), CoreError> {
+    let mut off = 0usize;
+    while buf.len().saturating_sub(off) >= 12 {
+        let block_type = read_u32(buf, off, *is_le)?;
+        if block_type == PCAPNG_SHB {
+            let bom = read_u32_le(buf, off + 8)?;
+            *is_le = bom == 0x1A2B_3C4D;
+            if !*is_le && bom != 0x4D3C_2B1A {
+                return Err(CoreError::PcapParseErr(StrBuf::from(
+                    "invalid pcapng byte-order magic",
+                )));
+            }
+            linktypes.clear();
+        }
+        let block_len = usize::try_from(read_u32(buf, off + 4, *is_le)?)
+            .map_err(|_| CoreError::PcapParseErr(StrBuf::from("block overflow")))?;
+        if block_len < 12 {
+            return Err(CoreError::PcapParseErr(StrBuf::from(
+                "invalid pcapng block size",
+            )));
+        }
+        let end = off
+            .checked_add(block_len)
+            .ok_or_else(|| CoreError::PcapParseErr(StrBuf::from("block overflow")))?;
+        if end > buf.len() {
+            break;
+        }
+        let body = &buf[off + 8..end - 4];
+        handle_pcapng_block(block_type, *is_le, body, linktypes, reasm, out)?;
+        off = end;
+    }
+    if off > 0 {
+        buf.drain(..off);
+    }
+    Ok(())
+}
+
 fn read_u16(data: &[u8], off: usize, is_le: bool) -> Result<u16, CoreError> {
     let slice = data
         .get(off..off + 2)

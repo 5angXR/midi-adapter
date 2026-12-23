@@ -2,13 +2,13 @@ use std::string::String as StrBuf;
 
 use adapter_core::{
     BitLens, BitOrder, Endian, FrameSpan, IntegrityAlgebra, IntegrityCodec, IntegrityDomain,
-    IntegritySpec, LogicalFrame, MidiSpec, NoopPluginHost, StreamTransform, encode_integrity_bytes,
-    eval_integrity, pack_msb_block, write_bits,
+    IntegritySpec, LogicalFrame, MidiSpec, NoopPluginHost, ParamBinding, ScaleSpec,
+    StreamTransform, encode_integrity_bytes, eval_integrity, pack_msb_block, write_bits,
 };
 use adapter_infer::{
-    ColRole, SynthSpecArgs, TimestampedFrame, build_midpoint_replay, cluster_active_frames,
-    infer_monotonic_sweep, infer_snapshot_diff, infer_switch_toggle, learn_quiet_mask,
-    profile_cluster, solve_integrity, synthesize_midispec,
+    ColRole, InferredParam, MergeParamArgs, SynthSpecArgs, TimestampedFrame, build_midpoint_replay,
+    cluster_active_frames, infer_monotonic_sweep, infer_snapshot_diff, infer_switch_toggle,
+    learn_quiet_mask, merge_learned_param, profile_cluster, solve_integrity, synthesize_midispec,
 };
 
 struct XorShift64 {
@@ -392,4 +392,158 @@ fn modsum_bitxor_toggle_and_snapshot_diff() {
             alg: solved_mod.spec.alg,
         },
     );
+}
+
+#[test]
+fn merge_learned_param_accumulates_multiple_params_and_snapshot() {
+    let integrity = IntegritySpec {
+        domain: IntegrityDomain::Wire,
+        input_span: FrameSpan {
+            start_from_head: 1,
+            end_from_tail: 2,
+        },
+        target_span: FrameSpan {
+            start_from_head: 10,
+            end_from_tail: 1,
+        },
+        codec: IntegrityCodec::U7Be,
+        alg: IntegrityAlgebra::ModSum {
+            modulus: 128,
+            init: 0,
+            twos_complement: true,
+            out_mask: 0x7F,
+        },
+    };
+    let transform = StreamTransform::MsbBlockPack {
+        data_bytes_per_block: 7,
+        bit_order: BitOrder::LsbFirst,
+        msb_at_head: true,
+    };
+    let sample_write = build_wire_frame(
+        &[0xF0, 0x00, 0x21, 0x45, 0x12],
+        &[0x01, 0x04, 0x00, 0x00],
+        transform,
+        integrity.alg,
+        1,
+        IntegrityCodec::U7Be,
+    );
+    let drive_inf = InferredParam {
+        transform,
+        lens: BitLens {
+            bit_offset: 16,
+            bit_width: 12,
+            signed: false,
+            endian: Endian::Little,
+        },
+        min_val: 0,
+        max_val: 4095,
+        score: 120.0,
+    };
+    let spec1 = merge_learned_param(
+        None,
+        MergeParamArgs {
+            dev_id: "my-amp",
+            dev_name: "My Amp",
+            sample_frame: &sample_write,
+            payload_span: FrameSpan {
+                start_from_head: 5,
+                end_from_tail: 2,
+            },
+            integrity,
+            param_id: "amp.drive",
+            param_label: "Drive",
+            param_group: "Amp",
+            scale: ScaleSpec::Linear {
+                raw_min: 0,
+                raw_max: 4095,
+                phys_min: 0.0,
+                phys_max: 10.0,
+                unit: StrBuf::from(""),
+            },
+            inferred: &drive_inf,
+            is_snapshot: false,
+        },
+    )
+    .unwrap();
+
+    let bypass_inf = InferredParam {
+        transform,
+        lens: BitLens {
+            bit_offset: 28,
+            bit_width: 1,
+            signed: false,
+            endian: Endian::Little,
+        },
+        min_val: 0,
+        max_val: 1,
+        score: 99.0,
+    };
+    let spec2 = merge_learned_param(
+        Some(&spec1),
+        MergeParamArgs {
+            dev_id: "my-amp",
+            dev_name: "My Amp",
+            sample_frame: &sample_write,
+            payload_span: FrameSpan {
+                start_from_head: 5,
+                end_from_tail: 2,
+            },
+            integrity,
+            param_id: "amp.bypass",
+            param_label: "Bypass",
+            param_group: "Amp",
+            scale: ScaleSpec::Toggle {
+                off_raw: 0,
+                on_raw: 1,
+            },
+            inferred: &bypass_inf,
+            is_snapshot: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(spec2.envelopes.len(), 1);
+    assert_eq!(spec2.parameters.len(), 2);
+
+    let sample_dump = build_wire_frame(
+        &[0xF0, 0x00, 0x21, 0x45, 0x20],
+        &[0x11, 0x22, 0x33, 0x44],
+        transform,
+        integrity.alg,
+        1,
+        IntegrityCodec::U7Be,
+    );
+    let spec3 = merge_learned_param(
+        Some(&spec2),
+        MergeParamArgs {
+            dev_id: "my-amp",
+            dev_name: "My Amp",
+            sample_frame: &sample_dump,
+            payload_span: FrameSpan {
+                start_from_head: 5,
+                end_from_tail: 2,
+            },
+            integrity,
+            param_id: "amp.drive",
+            param_label: "Drive",
+            param_group: "Amp",
+            scale: ScaleSpec::Linear {
+                raw_min: 0,
+                raw_max: 4095,
+                phys_min: 0.0,
+                phys_max: 10.0,
+                unit: StrBuf::from(""),
+            },
+            inferred: &drive_inf,
+            is_snapshot: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(spec3.envelopes.len(), 2);
+    assert_eq!(spec3.parameters.len(), 2);
+    let drive = spec3.find_param("amp.drive").unwrap();
+    let ParamBinding::SysEx(sysex) = &drive.binding else {
+        panic!("expected SysEx binding");
+    };
+    assert_eq!(sysex.write_envelope.as_deref(), Some("param_write"));
+    assert_eq!(sysex.snapshot_envelope.as_deref(), Some("patch_dump"));
 }

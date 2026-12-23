@@ -1,4 +1,5 @@
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::String as StrBuf;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -340,6 +341,154 @@ pub fn synthesize_midispec(args: SynthSpecArgs<'_>) -> Result<MidiSpec, InferErr
         envelopes,
         parameters,
     })
+}
+
+/// Inputs for merging a learned parameter into a new or existing `MidiSpec`.
+#[derive(Debug, Clone)]
+pub struct MergeParamArgs<'a> {
+    pub dev_id: &'a str,
+    pub dev_name: &'a str,
+    pub sample_frame: &'a [u8],
+    pub payload_span: FrameSpan,
+    pub integrity: IntegritySpec,
+    pub param_id: &'a str,
+    pub param_label: &'a str,
+    pub param_group: &'a str,
+    pub scale: ScaleSpec,
+    pub inferred: &'a InferredParam,
+    pub is_snapshot: bool,
+}
+
+/// Synthesizes or merges a learned parameter into a multi-parameter `MidiSpec`.
+pub fn merge_learned_param(
+    existing: Option<&MidiSpec>,
+    args: MergeParamArgs<'_>,
+) -> Result<MidiSpec, InferError> {
+    let host = NoopPluginHost;
+    let span = args.payload_span;
+    let frame = args.sample_frame;
+    if frame.len() < span.start_from_head + span.end_from_tail + 1 {
+        return Err(InferError::InsufficientSamples);
+    }
+    let prefix_hex = format_hex_bytes(&frame[..span.start_from_head]);
+    let suffix_hex = format_hex_bytes(&frame[frame.len() - 1..]);
+    let wire_payload = &frame[span.start_from_head..(frame.len() - span.end_from_tail)];
+    let unpacked_sample = unpack_chain(&[args.inferred.transform], wire_payload, &host)?;
+    let zeroed_tpl = write_bits(&unpacked_sample, args.inferred.lens, 0)?;
+
+    let cand_env = EnvelopeSpec {
+        prefix: prefix_hex,
+        suffix: suffix_hex,
+        request_frame: None,
+        payload_span: span,
+        integrity: Some(args.integrity),
+        transforms: vec![args.inferred.transform],
+        chunking: None,
+    };
+
+    let mut spec = match existing {
+        Some(prev) => prev.clone(),
+        None => MidiSpec {
+            schema_version: 1,
+            dev: DevMeta {
+                id: StrBuf::from(args.dev_id),
+                name: StrBuf::from(args.dev_name),
+                identity_reply_mask: None,
+                min_frame_interval_ms: 8,
+            },
+            session: None,
+            envelopes: BTreeMap::new(),
+            parameters: Vec::new(),
+        },
+    };
+
+    let env_name = find_or_insert_env(&mut spec.envelopes, cand_env, args.is_snapshot);
+    let tpl_hex = format_hex_bytes(&zeroed_tpl);
+    upsert_learned_param(&mut spec.parameters, &env_name, &tpl_hex, &args);
+    Ok(spec)
+}
+
+fn find_or_insert_env(
+    envelopes: &mut BTreeMap<StrBuf, EnvelopeSpec>,
+    cand: EnvelopeSpec,
+    is_snapshot: bool,
+) -> StrBuf {
+    for (name, env) in envelopes.iter() {
+        if env.prefix == cand.prefix
+            && env.suffix == cand.suffix
+            && env.payload_span == cand.payload_span
+            && env.integrity == cand.integrity
+            && env.transforms == cand.transforms
+        {
+            return name.clone();
+        }
+    }
+    let base = if is_snapshot {
+        "patch_dump"
+    } else {
+        "param_write"
+    };
+    if !envelopes.contains_key(base) {
+        envelopes.insert(StrBuf::from(base), cand);
+        return StrBuf::from(base);
+    }
+    let mut idx = 2usize;
+    loop {
+        let name = format!("{base}_{idx}");
+        if !envelopes.contains_key(&name) {
+            envelopes.insert(name.clone(), cand);
+            return name;
+        }
+        idx += 1;
+    }
+}
+
+fn upsert_learned_param(
+    params: &mut Vec<ParamSpec>,
+    env_name: &str,
+    tpl_hex: &str,
+    args: &MergeParamArgs<'_>,
+) {
+    if let Some(prev) = params.iter_mut().find(|item| item.id == args.param_id) {
+        prev.label = StrBuf::from(args.param_label);
+        prev.group = StrBuf::from(args.param_group);
+        prev.scale = args.scale.clone();
+        if let ParamBinding::SysEx(sysex) = &mut prev.binding {
+            if args.is_snapshot {
+                sysex.snapshot_envelope = Some(StrBuf::from(env_name));
+                sysex.snapshot_lens = Some(args.inferred.lens);
+            } else {
+                sysex.write_envelope = Some(StrBuf::from(env_name));
+                sysex.write_template_unpacked = Some(StrBuf::from(tpl_hex));
+                sysex.write_lens = Some(args.inferred.lens);
+            }
+            return;
+        }
+    }
+    let binding = if args.is_snapshot {
+        SysExBinding {
+            write_envelope: None,
+            write_template_unpacked: None,
+            write_lens: None,
+            snapshot_envelope: Some(StrBuf::from(env_name)),
+            snapshot_lens: Some(args.inferred.lens),
+        }
+    } else {
+        SysExBinding {
+            write_envelope: Some(StrBuf::from(env_name)),
+            write_template_unpacked: Some(StrBuf::from(tpl_hex)),
+            write_lens: Some(args.inferred.lens),
+            snapshot_envelope: None,
+            snapshot_lens: None,
+        }
+    };
+    params.push(ParamSpec {
+        id: StrBuf::from(args.param_id),
+        label: StrBuf::from(args.param_label),
+        group: StrBuf::from(args.param_group),
+        scale: args.scale.clone(),
+        binding: ParamBinding::SysEx(binding),
+    });
 }
 
 fn unpack_all(

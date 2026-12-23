@@ -114,6 +114,44 @@ body {
   background: #1e293b;
 }
 
+.btn-danger {
+  background: #7f1d1d;
+  border-color: #991b1b;
+  padding: 4px 8px;
+}
+
+.sub-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 20px;
+  background: #0f172a;
+  border-bottom: 1px solid #1f2937;
+}
+
+.saved-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hex-log {
+  background: #090e1a;
+  border: 1px solid #1e293b;
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  font-size: 11px;
+  color: #cbd5e1;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.hex-line {
+  padding: 2px 0;
+}
+
 .file-label {
   display: inline-block;
 }
@@ -236,8 +274,11 @@ body {
 }
 
 .route-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
   font-family: ui-monospace, SFMono-Regular, monospace;
   font-size: 12px;
-  padding: 4px 0;
+  padding: 6px 0;
   border-bottom: 1px solid #1e293b;
 }

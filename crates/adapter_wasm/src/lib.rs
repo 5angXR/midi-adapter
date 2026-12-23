@@ -6,12 +6,14 @@ use std::vec::Vec;
 use adapter_core::framing::format_hex_bytes;
 use adapter_core::{
     CoreError, Endian, FrameSpan, IntegritySpec, MidiSpec, MidiStreamParser, ParamBinding,
-    ParserCfg, PluginHost, StreamTransform, UsbDir, parse_pcap_usb_midi, raw_to_phys,
+    ParserCfg, PluginHost, ScaleSpec, StreamTransform, UsbDir, parse_hex_bytes,
+    parse_pcap_usb_midi, raw_to_phys,
 };
 use adapter_infer::{
-    ColProfile, ColRole, InferredParam, SynthSpecArgs, TimestampedFrame, build_midpoint_replay,
-    cluster_active_frames, infer_monotonic_sweep, infer_snapshot_diff, infer_switch_toggle,
-    learn_quiet_mask, profile_cluster, solve_integrity, synthesize_midispec,
+    ColProfile, ColRole, InferredParam, MergeParamArgs, SynthSpecArgs, TimestampedFrame,
+    build_midpoint_replay, cluster_active_frames, infer_monotonic_sweep, infer_snapshot_diff,
+    infer_switch_toggle, learn_quiet_mask, merge_learned_param, profile_cluster, solve_integrity,
+    synthesize_midispec,
 };
 use adapter_router::{DevSnap, RouteRule, RouterEngine};
 use serde::{Deserialize, Serialize};
@@ -114,6 +116,26 @@ pub enum WasmReq {
         inferred: InferredParamDto,
         min_val: i64,
         max_val: i64,
+    },
+    MergeLearnedParam {
+        existing_toml: Option<StrBuf>,
+        dev_id: StrBuf,
+        dev_name: StrBuf,
+        sample_frame: Vec<u8>,
+        payload_span: FrameSpan,
+        integrity: IntegritySpec,
+        param_id: StrBuf,
+        param_label: StrBuf,
+        param_group: StrBuf,
+        scale: ScaleSpec,
+        inferred: InferredParamDto,
+        is_snapshot: bool,
+    },
+    RemoveRoute {
+        idx: usize,
+    },
+    RequestSnapshot {
+        dev_id: StrBuf,
     },
     GetState,
 }
@@ -337,6 +359,38 @@ impl WasmWorkbench {
                 min_val,
                 max_val,
             }),
+            WasmReq::MergeLearnedParam {
+                existing_toml,
+                dev_id,
+                dev_name,
+                sample_frame,
+                payload_span,
+                integrity,
+                param_id,
+                param_label,
+                param_group,
+                scale,
+                inferred,
+                is_snapshot,
+            } => handle_merge_param(MergeReqArgs {
+                existing_toml: existing_toml.as_deref(),
+                dev_id: &dev_id,
+                dev_name: &dev_name,
+                sample_frame: &sample_frame,
+                payload_span,
+                integrity,
+                param_id: &param_id,
+                param_label: &param_label,
+                param_group: &param_group,
+                scale,
+                inferred: &inferred,
+                is_snapshot,
+            }),
+            WasmReq::RemoveRoute { idx } => {
+                let _ = self.router.remove_route(idx);
+                self.state_resp()
+            }
+            WasmReq::RequestSnapshot { dev_id } => self.handle_request_snapshot(&dev_id),
             WasmReq::GetState => self.state_resp(),
         }
     }
@@ -425,6 +479,36 @@ impl WasmWorkbench {
         }
         WasmResp::Inbound {
             updates,
+            pending_cnt: self.router.pending_cnt(),
+        }
+    }
+
+    fn handle_request_snapshot(&self, dev_id: &str) -> WasmResp {
+        let Some(spec) = self.router.dev_spec(dev_id) else {
+            return WasmResp::Err {
+                detail: format!("unknown device: {dev_id}"),
+            };
+        };
+        let mut frames = Vec::new();
+        // ast-grep-ignore: rust-naming-value
+        for env in spec.envelopes.values() {
+            if let Some(req_hex) = &env.request_frame {
+                match parse_hex_bytes(req_hex) {
+                    Ok(bytes) => frames.push(WireFrameDto {
+                        dev_id: StrBuf::from(dev_id),
+                        hex: format_hex_bytes(&bytes),
+                        bytes,
+                    }),
+                    Err(err) => {
+                        return WasmResp::Err {
+                            detail: format!("{err}"),
+                        };
+                    }
+                }
+            }
+        }
+        WasmResp::Outbound {
+            frames,
             pending_cnt: self.router.pending_cnt(),
         }
     }
@@ -624,6 +708,83 @@ fn handle_export_spec(args: ExportSpecArgs<'_>) -> WasmResp {
                 detail: format!("{err}"),
             };
         }
+    };
+    WasmResp::SpecExported {
+        toml,
+        replay_hex: format_hex_bytes(&replay_bytes),
+        replay_bytes,
+    }
+}
+
+struct MergeReqArgs<'a> {
+    existing_toml: Option<&'a str>,
+    dev_id: &'a str,
+    dev_name: &'a str,
+    sample_frame: &'a [u8],
+    payload_span: FrameSpan,
+    integrity: IntegritySpec,
+    param_id: &'a str,
+    param_label: &'a str,
+    param_group: &'a str,
+    scale: ScaleSpec,
+    inferred: &'a InferredParamDto,
+    is_snapshot: bool,
+}
+
+fn handle_merge_param(args: MergeReqArgs<'_>) -> WasmResp {
+    let existing = match args.existing_toml {
+        Some(text) if !text.trim().is_empty() => match MidiSpec::from_toml(text) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                return WasmResp::Err {
+                    detail: format!("{err}"),
+                };
+            }
+        },
+        _ => None,
+    };
+    let inf = InferredParam {
+        transform: args.inferred.transform,
+        lens: args.inferred.lens,
+        min_val: args.inferred.min_val,
+        max_val: args.inferred.max_val,
+        score: args.inferred.score,
+    };
+    let spec = match merge_learned_param(
+        existing.as_ref(),
+        MergeParamArgs {
+            dev_id: args.dev_id,
+            dev_name: args.dev_name,
+            sample_frame: args.sample_frame,
+            payload_span: args.payload_span,
+            integrity: args.integrity,
+            param_id: args.param_id,
+            param_label: args.param_label,
+            param_group: args.param_group,
+            scale: args.scale,
+            inferred: &inf,
+            is_snapshot: args.is_snapshot,
+        },
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            return WasmResp::Err {
+                detail: format!("{err}"),
+            };
+        }
+    };
+    let toml = match spec.to_toml() {
+        Ok(text) => text,
+        Err(err) => {
+            return WasmResp::Err {
+                detail: format!("{err}"),
+            };
+        }
+    };
+    let replay_bytes = if args.is_snapshot {
+        Vec::new()
+    } else {
+        build_midpoint_replay(&spec, args.param_id, inf.min_val, inf.max_val).unwrap_or_default()
     };
     WasmResp::SpecExported {
         toml,

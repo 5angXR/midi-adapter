@@ -1,33 +1,129 @@
 import type { ReactElement } from "react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
-import { ApreWorkbench } from "./components/ApreWorkbench";
 import { ConsoleAndRouter } from "./components/ConsoleAndRouter";
-import { ActionBtn, TextInput } from "./components/FormPrimitives";
+import { ActionBtn, SelectInput, TextInput } from "./components/FormPrimitives";
+import { LearningWorkbench } from "./components/LearningWorkbench";
 import { WasmClient } from "./engine/wasmClient";
 import { DEMO_AMP_SPEC_TOML, DEMO_PEDAL_SPEC_TOML } from "./presets/demoSpec";
 import { BleMidiTransport } from "./transport/bleMidi";
 import { BridgeWsClient } from "./transport/bridgeWs";
+import type { WebMidiPorts } from "./transport/webMidi";
 import { WebMidiTransport } from "./transport/webMidi";
-import type { DevSnap, MidiSpec, RouteRule } from "./types/protocol";
+import type {
+  BridgeServerEvt,
+  DevSnap,
+  MidiPortListDto,
+  MidiSpec,
+  QuietFrameDto,
+  RouteRule,
+} from "./types/protocol";
 import { getSpecDev } from "./types/protocol";
-import { arrLen, errToText, readRef } from "./utils/platform";
+import {
+  arrLen,
+  deleteSpecFromStorage,
+  errToText,
+  loadSavedSpecs,
+  mapEntries,
+  readRef,
+  readUrlParam,
+  saveSpecToStorage,
+  writeRef,
+} from "./utils/platform";
 
 export function App(): ReactElement {
   const [wasm, setWasm] = useState<WasmClient | null>(null);
-  const [activeView, setActiveView] = useState<"apre" | "console">("console");
+  const [activeView, setActiveView] = useState<"learn" | "console">("console");
   const [specs, setSpecs] = useState<readonly MidiSpec[]>([]);
   const [snaps, setSnaps] = useState<readonly DevSnap[]>([]);
   const [routes, setRoutes] = useState<readonly RouteRule[]>([]);
+  const [savedSpecs, setSavedSpecs] = useState<Record<string, string>>(() => loadSavedSpecs());
   const [pendingCnt, setPendingCnt] = useState<number>(0);
   const [tomlDraft, setTomlDraft] = useState<string>(DEMO_AMP_SPEC_TOML);
   const [liveFrames, setLiveFrames] = useState<readonly (readonly number[])[]>([]);
-  const [bridgeAddr, setBridgeAddr] = useState<string>("127.0.0.1:17440");
-  const [bridgeToken, setBridgeToken] = useState<string>("");
+  const [quietFrames, setQuietFrames] = useState<readonly QuietFrameDto[]>([]);
+  const [capturePhase, setCapturePhase] = useState<"idle" | "quiet" | "action">("idle");
+  const [bridgeAddr, setBridgeAddr] = useState<string>(
+    () => readUrlParam("bridge") || "127.0.0.1:17440",
+  );
+  const [bridgeToken, setBridgeToken] = useState<string>(() => readUrlParam("token"));
   const [connStatus, setConnStatus] = useState<string>("standalone");
+  const [webPorts, setWebPorts] = useState<WebMidiPorts | null>(null);
+  const [selDevIn, setSelDevIn] = useState<string>("");
+  const [selDevOut, setSelDevOut] = useState<string>("");
+  const [selCtrlIn, setSelCtrlIn] = useState<string>("");
+  const [boundDevId, setBoundDevId] = useState<string>("generic-amp-v1");
+  const [boundCtrlId, setBoundCtrlId] = useState<string>("foot-pedal-v1");
+  const [bridgePorts, setBridgePorts] = useState<MidiPortListDto | null>(null);
+  const [brHwIn, setBrHwIn] = useState<string>("");
+  const [brHwOut, setBrHwOut] = useState<string>("");
+  const [brHostIn, setBrHostIn] = useState<string>("");
+  const [brHostOut, setBrHostOut] = useState<string>("");
+
   const midiRef = useRef<WebMidiTransport>(new WebMidiTransport());
   const bleRef = useRef<BleMidiTransport>(new BleMidiTransport());
   const bridgeRef = useRef<BridgeWsClient>(new BridgeWsClient());
+  const phaseRef = useRef<"idle" | "quiet" | "action">("idle");
+  const wasmRef = useRef<WasmClient | null>(null);
+  const boundIdsRef = useRef<{ devId: string; ctrlId: string }>({
+    devId: "generic-amp-v1",
+    ctrlId: "foot-pedal-v1",
+  });
+
+  useEffect((): void => {
+    writeRef(phaseRef, capturePhase);
+  }, [capturePhase]);
+
+  useEffect((): void => {
+    writeRef(wasmRef, wasm);
+  }, [wasm]);
+
+  useEffect((): void => {
+    writeRef(boundIdsRef, { devId: boundDevId, ctrlId: boundCtrlId });
+  }, [boundDevId, boundCtrlId]);
+
+  const recordInboundBytes = useCallback((bytes: Uint8Array, sourceDevId: string): void => {
+    const arr = Array.from(bytes);
+    const phase = readRef(phaseRef);
+    if (phase === "quiet") {
+      setQuietFrames((prev) => [...prev.slice(-299), { ts_ms: Date.now(), bytes: arr }]);
+    } else {
+      setLiveFrames((prev) => [...prev.slice(-499), arr]);
+    }
+    const client = readRef(wasmRef);
+    if (client !== null && sourceDevId !== "") {
+      const resp = client.feedInbound(sourceDevId, arr);
+      if (resp.status === "inbound") {
+        const st = client.getState();
+        if (st.status === "state") {
+          setSnaps(st.devs);
+          setPendingCnt(st.pending_cnt);
+        }
+      }
+    }
+  }, []);
+
+  const connectBridge = useCallback(
+    (addr: string, token: string): void => {
+      readRef(bridgeRef).connect(addr, token, {
+        onStatus: setConnStatus,
+        onEvt: (evt: BridgeServerEvt): void => {
+          if (evt.type === "port_list") {
+            setBridgePorts(evt);
+          } else if (evt.type === "state_snap") {
+            setSnaps(evt.devs);
+            setRoutes(evt.routes);
+          } else if (evt.type === "err_evt") {
+            setConnStatus(`bridge err: ${evt.detail}`);
+          }
+        },
+        onBin: (evt): void => {
+          recordInboundBytes(evt.bytes, readRef(boundIdsRef).devId);
+        },
+      });
+    },
+    [recordInboundBytes],
+  );
 
   useEffect((): (() => void) => {
     let active = true;
@@ -37,12 +133,29 @@ export function App(): ReactElement {
           return;
         }
         setWasm(client);
-        const r1 = client.loadSpec(DEMO_AMP_SPEC_TOML);
-        const r2 = client.loadSpec(DEMO_PEDAL_SPEC_TOML);
-        if (r1.status === "spec_loaded" && r2.status === "spec_loaded") {
-          setSpecs([r1.spec, r2.spec]);
-          setSnaps(r2.devs);
-          setRoutes(r2.routes);
+        const stored = mapEntries(loadSavedSpecs());
+        const initTomls =
+          arrLen(stored) > 0
+            ? stored.map(([, toml]) => toml)
+            : [DEMO_AMP_SPEC_TOML, DEMO_PEDAL_SPEC_TOML];
+        const loadedSpecs: MidiSpec[] = [];
+        for (const toml of initTomls) {
+          const res = client.loadSpec(toml);
+          if (res.status === "spec_loaded") {
+            loadedSpecs.push(res.spec);
+            setSnaps(res.devs);
+            setRoutes(res.routes);
+          }
+        }
+        setSpecs(loadedSpecs);
+        const firstSpec = loadedSpecs[0];
+        if (firstSpec !== undefined) {
+          setBoundDevId(getSpecDev(firstSpec).id);
+        }
+        const urlBridge = readUrlParam("bridge");
+        const urlToken = readUrlParam("token");
+        if (urlBridge !== "" && urlToken !== "") {
+          connectBridge(urlBridge, urlToken);
         }
       })
       .catch((err: unknown): void => {
@@ -52,7 +165,7 @@ export function App(): ReactElement {
       active = false;
       readRef(bridgeRef).disconnect();
     };
-  }, []);
+  }, [connectBridge]);
 
   useEffect((): (() => void) | undefined => {
     if (wasm === null) {
@@ -72,18 +185,62 @@ export function App(): ReactElement {
     return (): void => window.clearInterval(timer);
   }, [wasm]);
 
+  const applyWebMidiBind = useCallback(
+    (inId: string, outId: string, ctrlId: string): void => {
+      try {
+        readRef(midiRef).bindPorts(
+          inId,
+          outId,
+          ctrlId,
+          (bytes): void => recordInboundBytes(bytes, readRef(boundIdsRef).devId),
+          (bytes): void => recordInboundBytes(bytes, readRef(boundIdsRef).ctrlId),
+        );
+      } catch (err) {
+        setConnStatus(`webmidi bind err: ${errToText(err)}`);
+      }
+    },
+    [recordInboundBytes],
+  );
+
+  const handleConnectWebMidi = async (): Promise<void> => {
+    try {
+      const ports = await readRef(midiRef).connect((updated): void => {
+        setWebPorts(updated);
+      });
+      setWebPorts(ports);
+      const firstIn = ports.inputs[0]?.id ?? "";
+      const firstOut = ports.outputs[0]?.id ?? "";
+      setSelDevIn(firstIn);
+      setSelDevOut(firstOut);
+      applyWebMidiBind(firstIn, firstOut, selCtrlIn);
+      setConnStatus(`webmidi (${arrLen(ports.inputs)} in / ${arrLen(ports.outputs)} out)`);
+    } catch (err) {
+      setConnStatus(`webmidi err: ${errToText(err)}`);
+    }
+  };
+
+  const handleConnectBleMidi = async (): Promise<void> => {
+    try {
+      await readRef(bleRef).connect((bytes): void => {
+        recordInboundBytes(bytes, readRef(boundIdsRef).devId);
+      });
+      setConnStatus("ble-midi connected");
+    } catch (err) {
+      setConnStatus(`ble-midi err: ${errToText(err)}`);
+    }
+  };
+
   const handleLoadToml = (toml: string): void => {
     if (wasm === null) {
       return;
     }
     const resp = wasm.loadSpec(toml);
     if (resp.status === "spec_loaded") {
-      setSpecs((prev) => [
-        ...prev.filter((item) => getSpecDev(item).id !== getSpecDev(resp.spec).id),
-        resp.spec,
-      ]);
+      const loadedId = getSpecDev(resp.spec).id;
+      setSpecs((prev) => [...prev.filter((item) => getSpecDev(item).id !== loadedId), resp.spec]);
       setSnaps(resp.devs);
       setRoutes(resp.routes);
+      setBoundDevId(loadedId);
     }
     if (connStatus === "connected") {
       readRef(bridgeRef).sendCmd({ type: "load_spec", toml });
@@ -128,39 +285,51 @@ export function App(): ReactElement {
     }
   };
 
-  const handleConnectBridge = (): void => {
-    readRef(bridgeRef).connect(bridgeAddr, bridgeToken, {
-      onStatus: setConnStatus,
-      onJson: (rawJson: string): void => {
-        if (rawJson.includes('"err_evt"')) {
-          setConnStatus(`bridge err: ${rawJson}`);
-        }
-      },
-      onBin: (evt): void => {
-        setLiveFrames((prev) => [...prev.slice(-199), Array.from(evt.bytes)]);
-      },
-    });
-  };
-
-  const handleConnectWebMidi = async (): Promise<void> => {
-    try {
-      const ports = await readRef(midiRef).connect();
-      setConnStatus(`webmidi (${arrLen(ports.inputs)} in / ${arrLen(ports.outputs)} out)`);
-    } catch (err) {
-      setConnStatus(`webmidi err: ${errToText(err)}`);
+  const handleRemoveRoute = (idx: number): void => {
+    if (wasm === null) {
+      return;
+    }
+    const resp = wasm.removeRoute(idx);
+    if (resp.status === "state") {
+      setRoutes(resp.routes);
+    }
+    if (connStatus === "connected") {
+      readRef(bridgeRef).removeRoute(idx);
     }
   };
 
-  const handleConnectBleMidi = async (): Promise<void> => {
-    try {
-      await readRef(bleRef).connect((bytes): void => {
-        setLiveFrames((prev) => [...prev.slice(-199), Array.from(bytes)]);
-      });
-      setConnStatus("ble-midi connected");
-    } catch (err) {
-      setConnStatus(`ble-midi err: ${errToText(err)}`);
+  const sendWireFrame = (bytes: Uint8Array): void => {
+    readRef(midiRef).send(bytes);
+    readRef(bleRef).send(bytes);
+    if (connStatus === "connected") {
+      readRef(bridgeRef).replayWire("HostToDev", bytes);
     }
   };
+
+  const handleRequestSnapshot = (devId: string): void => {
+    if (wasm === null) {
+      return;
+    }
+    const resp = wasm.requestSnapshot(devId);
+    if (resp.status === "outbound") {
+      for (const frame of resp.frames) {
+        sendWireFrame(new Uint8Array(frame.bytes));
+      }
+    }
+  };
+
+  const handleStartQuiet = (): void => {
+    setQuietFrames([]);
+    setCapturePhase("quiet");
+    window.setTimeout((): void => {
+      setCapturePhase((curr) => (curr === "quiet" ? "idle" : curr));
+    }, 3000);
+  };
+
+  const specIdOpts = specs.map((spec) => {
+    const id = getSpecDev(spec).id;
+    return { val: id, label: id };
+  });
 
   return (
     <div className="app-shell">
@@ -177,15 +346,15 @@ export function App(): ReactElement {
             onClick={(): void => setActiveView("console")}
           />
           <ActionBtn
-            className={activeView === "apre" ? "btn btn-primary" : "btn btn-secondary"}
-            label="APRE Workbench"
-            title="Switch to reverse engineering view"
-            onClick={(): void => setActiveView("apre")}
+            className={activeView === "learn" ? "btn btn-primary" : "btn btn-secondary"}
+            label="Protocol Learning"
+            title="Switch to guided protocol learning view"
+            onClick={(): void => setActiveView("learn")}
           />
           <ActionBtn
             className="btn btn-secondary"
             label="WebMIDI"
-            title="Connect browser WebMIDI ports"
+            title="Enable browser WebMIDI ports"
             onClick={(): void => void handleConnectWebMidi()}
           />
           <ActionBtn
@@ -208,10 +377,112 @@ export function App(): ReactElement {
             className="btn btn-accent"
             label="Connect Bridge"
             title="Connect local adapter_bridge daemon"
-            onClick={handleConnectBridge}
+            onClick={(): void => connectBridge(bridgeAddr, bridgeToken)}
           />
         </div>
       </header>
+
+      {webPorts !== null && (
+        <div className="sub-bar">
+          <span className="muted">WebMIDI Ports:</span>
+          <SelectInput
+            currVal={selDevIn}
+            opts={[
+              { val: "", label: "Dev In (none)" },
+              ...webPorts.inputs.map((p) => ({ val: p.id, label: `In: ${p.name}` })),
+            ]}
+            onValChange={(val): void => {
+              setSelDevIn(val);
+              applyWebMidiBind(val, selDevOut, selCtrlIn);
+            }}
+          />
+          <SelectInput
+            currVal={selDevOut}
+            opts={[
+              { val: "", label: "Dev Out (none)" },
+              ...webPorts.outputs.map((p) => ({ val: p.id, label: `Out: ${p.name}` })),
+            ]}
+            onValChange={(val): void => {
+              setSelDevOut(val);
+              applyWebMidiBind(selDevIn, val, selCtrlIn);
+            }}
+          />
+          <SelectInput
+            currVal={selCtrlIn}
+            opts={[
+              { val: "", label: "Ctrl In (optional)" },
+              ...webPorts.inputs.map((p) => ({ val: p.id, label: `Ctrl: ${p.name}` })),
+            ]}
+            onValChange={(val): void => {
+              setSelCtrlIn(val);
+              applyWebMidiBind(selDevIn, selDevOut, val);
+            }}
+          />
+          {arrLen(specIdOpts) > 0 && (
+            <>
+              <SelectInput currVal={boundDevId} opts={specIdOpts} onValChange={setBoundDevId} />
+              <SelectInput currVal={boundCtrlId} opts={specIdOpts} onValChange={setBoundCtrlId} />
+            </>
+          )}
+        </div>
+      )}
+
+      {bridgePorts !== null && (
+        <div className="sub-bar">
+          <span className="muted">Bridge MIDI ({bridgePorts.active_desc}):</span>
+          <SelectInput
+            currVal={brHwIn}
+            opts={[
+              { val: "", label: "HW In (none)" },
+              ...bridgePorts.inputs.map((name) => ({ val: name, label: `HW In: ${name}` })),
+            ]}
+            onValChange={setBrHwIn}
+          />
+          <SelectInput
+            currVal={brHwOut}
+            opts={[
+              { val: "", label: "HW Out (none)" },
+              ...bridgePorts.outputs.map((name) => ({ val: name, label: `HW Out: ${name}` })),
+            ]}
+            onValChange={setBrHwOut}
+          />
+          <SelectInput
+            currVal={brHostIn}
+            opts={[
+              { val: "", label: "Loop Host In (opt)" },
+              ...bridgePorts.inputs.map((name) => ({ val: name, label: `Host In: ${name}` })),
+            ]}
+            onValChange={setBrHostIn}
+          />
+          <SelectInput
+            currVal={brHostOut}
+            opts={[
+              { val: "", label: "Loop Host Out (opt)" },
+              ...bridgePorts.outputs.map((name) => ({ val: name, label: `Host Out: ${name}` })),
+            ]}
+            onValChange={setBrHostOut}
+          />
+          <ActionBtn
+            className="btn btn-primary"
+            label="Bind Bridge Ports"
+            title="Connect selected hardware / loopMIDI ports on adapter_bridge"
+            onClick={(): void =>
+              readRef(bridgeRef).connectPorts({
+                hw_in: brHwIn === "" ? null : brHwIn,
+                hw_out: brHwOut === "" ? null : brHwOut,
+                host_in: brHostIn === "" ? null : brHostIn,
+                host_out: brHostOut === "" ? null : brHostOut,
+              })
+            }
+          />
+          <ActionBtn
+            className="btn btn-secondary"
+            label="Refresh"
+            title="Refresh system MIDI port list"
+            onClick={(): void => readRef(bridgeRef).listPorts()}
+          />
+        </div>
+      )}
 
       <main className="main-area">
         {wasm === null ? (
@@ -222,21 +493,35 @@ export function App(): ReactElement {
             specs={specs}
             snaps={snaps}
             routes={routes}
+            savedSpecs={savedSpecs}
             pendingCnt={pendingCnt}
             tomlDraft={tomlDraft}
             onTomlDraftChange={setTomlDraft}
             onLoadToml={handleLoadToml}
+            onSaveSpec={(devId, toml): void => setSavedSpecs(saveSpecToStorage(devId, toml))}
+            onDeleteSavedSpec={(devId): void => setSavedSpecs(deleteSpecFromStorage(devId))}
+            onRequestSnapshot={handleRequestSnapshot}
             onParamChange={handleParamChange}
             onAddRoute={handleAddRoute}
+            onRemoveRoute={handleRemoveRoute}
           />
         ) : (
-          <ApreWorkbench
+          <LearningWorkbench
             wasm={wasm}
             liveFrames={liveFrames}
-            onReplayWire={(bytes): void => {
-              readRef(midiRef).send(bytes);
-              readRef(bleRef).send(bytes);
+            quietFrames={quietFrames}
+            capturePhase={capturePhase}
+            onStartQuiet={handleStartQuiet}
+            onToggleAction={(): void =>
+              setCapturePhase((prev) => (prev === "action" ? "idle" : "action"))
+            }
+            onClearCapture={(): void => {
+              setLiveFrames([]);
+              setQuietFrames([]);
+              setCapturePhase("idle");
             }}
+            onReplayWire={sendWireFrame}
+            onSaveSpec={(devId, toml): void => setSavedSpecs(saveSpecToStorage(devId, toml))}
             onLoadSpecToConsole={(toml): void => {
               setTomlDraft(toml);
               handleLoadToml(toml);

@@ -1,9 +1,10 @@
 # Rust / Cargo build artifacts (keep Cargo.lock tracked per RS-DEP-01)
 /target/
 
-# Web / WASM build artifacts
+# Web / WASM / Release bundle build artifacts
 node_modules/
 dist/
+/dist-bundle/
 pkg/
 .vite/
 coverage/
