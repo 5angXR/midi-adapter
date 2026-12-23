@@ -1,10 +1,11 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::string::String as StrBuf;
 use std::sync::Arc;
 
 use adapter_core::{StreamingPcapReader, UsbDir};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -16,16 +17,34 @@ use crate::protocol::WireDir;
 const USBPCAP_BIN_NAMES: &[&str] = &["USBPcapCMD.exe", "USBPcapCMD"];
 
 /// Discovered `USBPcap` root-hub capture interface.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsbpcapIf {
     pub path: StrBuf,
     pub desc: StrBuf,
 }
 
+/// Individual USB device discovered beneath a `USBPcap` root-hub interface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbpcapDev {
+    pub hub: StrBuf,
+    pub dev_addr: u16,
+    pub label: StrBuf,
+}
+
 /// Continuously reads a live `USBPcapCMD -o -` / `dumpcap -w -` stream and emits tapped MIDI frames.
 pub async fn pump_pcap_stream<R: AsyncRead + Unpin>(
+    reader: R,
+    backend: Arc<dyn MidiPortBackend>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<usize, BridgeError> {
+    pump_pcap_stream_filtered(reader, backend, false, shutdown_rx).await
+}
+
+/// Continuously reads a live PCAP/PCAPNG stream and optionally suppresses 1-byte realtime `F8..FF` traffic.
+pub async fn pump_pcap_stream_filtered<R: AsyncRead + Unpin>(
     mut reader: R,
     backend: Arc<dyn MidiPortBackend>,
+    ignore_realtime: bool,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<usize, BridgeError> {
     let mut parser = StreamingPcapReader::new();
@@ -41,6 +60,9 @@ pub async fn pump_pcap_stream<R: AsyncRead + Unpin>(
                 }
                 let evts = parser.push(&buf[..n])?;
                 for evt in evts {
+                    if ignore_realtime && evt.bytes.len() == 1 && evt.bytes[0] >= 0xF8 {
+                        continue;
+                    }
                     let dir = match evt.dir {
                         UsbDir::HostToDev => WireDir::HostToDev,
                         UsbDir::DevToHost => WireDir::DevToHost,
@@ -48,6 +70,8 @@ pub async fn pump_pcap_stream<R: AsyncRead + Unpin>(
                     backend.emit_tap(TapEvt {
                         dir,
                         cable: evt.cable,
+                        bus: evt.bus,
+                        dev_addr: evt.dev_addr,
                         ts_us: evt.ts_us,
                         bytes: evt.bytes,
                     });
@@ -161,6 +185,53 @@ pub fn parse_usbpcap_interfaces(text: &str) -> Vec<UsbpcapIf> {
     out
 }
 
+/// Parses `USBPcapCMD --extcap-config --extcap-interface <hub>` output into USB devices.
+/// Child interface lines sharing `{parent=<addr>}` are merged into the root device label.
+pub fn parse_usbpcap_extcap_devs(hub_path: &str, text: &str) -> Vec<UsbpcapDev> {
+    let mut devs: Vec<UsbpcapDev> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("value ") {
+            continue;
+        }
+        let Some(display) = extract_braced_field(trimmed, "display=") else {
+            continue;
+        };
+        let parent_opt =
+            extract_braced_field(trimmed, "parent=").and_then(|raw| raw.parse::<u16>().ok());
+        let val_addr_opt =
+            extract_braced_field(trimmed, "value=").and_then(|raw| raw.parse::<u16>().ok());
+
+        if let Some(parent_addr) = parent_opt {
+            if let Some(existing) = devs.iter_mut().find(|item| item.dev_addr == parent_addr) {
+                if !existing.label.contains(&display) {
+                    existing.label.push_str(" / ");
+                    existing.label.push_str(&display);
+                }
+            } else {
+                devs.push(UsbpcapDev {
+                    hub: StrBuf::from(hub_path),
+                    dev_addr: parent_addr,
+                    label: display,
+                });
+            }
+        } else if let Some(dev_addr) = val_addr_opt {
+            if let Some(existing) = devs.iter_mut().find(|item| item.dev_addr == dev_addr) {
+                if existing.label.is_empty() {
+                    existing.label = display;
+                }
+            } else {
+                devs.push(UsbpcapDev {
+                    hub: StrBuf::from(hub_path),
+                    dev_addr,
+                    label: display,
+                });
+            }
+        }
+    }
+    devs
+}
+
 fn extract_braced_field(line: &str, key_prefix: &str) -> Option<StrBuf> {
     let mut rest = line;
     while let Some(open_idx) = rest.find('{') {
@@ -202,6 +273,23 @@ pub fn list_usbpcap_interfaces() -> Result<(PathBuf, Vec<UsbpcapIf>), BridgeErro
     Ok((first_exe, Vec::new()))
 }
 
+/// Lists all available `USBPcap` root hubs along with discovered attached USB devices.
+pub fn list_usbpcap_devs() -> Result<(PathBuf, Vec<UsbpcapIf>, Vec<UsbpcapDev>), BridgeError> {
+    let (exe, ifs) = list_usbpcap_interfaces()?;
+    let mut devs = Vec::new();
+    for iface in &ifs {
+        let Ok(out) = std::process::Command::new(&exe)
+            .args(["--extcap-config", "--extcap-interface", &iface.path])
+            .output()
+        else {
+            continue;
+        };
+        let stdout = StrBuf::from_utf8_lossy(&out.stdout);
+        devs.extend(parse_usbpcap_extcap_devs(&iface.path, &stdout));
+    }
+    Ok((exe, ifs, devs))
+}
+
 /// Builds the `USBPcapCMD` argument vector for live streaming of all devices on a USB root hub.
 pub fn build_usbpcap_args(hub_dev: &str) -> [StrBuf; 5] {
     [
@@ -213,14 +301,32 @@ pub fn build_usbpcap_args(hub_dev: &str) -> [StrBuf; 5] {
     ]
 }
 
-/// Spawns `USBPcapCMD -d <hub_dev> -A -o -` using a specific binary path and streams MIDI traffic.
-pub fn spawn_usbpcap_stream_with_exe(
-    exe: &std::path::Path,
+/// Builds the `USBPcapCMD` argument vector, optionally filtering to a single USB device address.
+pub fn build_usbpcap_args_filtered(hub_dev: &str, dev_addr: Option<u16>) -> Vec<StrBuf> {
+    if let Some(addr) = dev_addr {
+        vec![
+            StrBuf::from("-d"),
+            StrBuf::from(hub_dev),
+            StrBuf::from("--devices"),
+            format!("{addr}"),
+            StrBuf::from("-o"),
+            StrBuf::from("-"),
+        ]
+    } else {
+        build_usbpcap_args(hub_dev).to_vec()
+    }
+}
+
+/// Spawns `USBPcapCMD` using a specific binary path, optional device filter, and realtime suppression.
+pub fn spawn_usbpcap_stream_filtered(
+    exe: &Path,
     hub_dev: &str,
+    dev_addr: Option<u16>,
+    ignore_realtime: bool,
     backend: Arc<dyn MidiPortBackend>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<tokio::task::JoinHandle<Result<usize, BridgeError>>, BridgeError> {
-    let args = build_usbpcap_args(hub_dev);
+    let args = build_usbpcap_args_filtered(hub_dev, dev_addr);
     let mut child = Command::new(exe)
         .args(&args)
         .stdout(Stdio::piped())
@@ -232,11 +338,21 @@ pub fn spawn_usbpcap_stream_with_exe(
         .take()
         .ok_or_else(|| BridgeError::Midi(StrBuf::from("failed to capture USBPcapCMD stdout")))?;
     let task = tokio::spawn(async move {
-        let res = pump_pcap_stream(stdout, backend, shutdown_rx).await;
+        let res = pump_pcap_stream_filtered(stdout, backend, ignore_realtime, shutdown_rx).await;
         let _ = child.kill().await;
         res
     });
     Ok(task)
+}
+
+/// Spawns `USBPcapCMD -d <hub_dev> -A -o -` using a specific binary path and streams MIDI traffic.
+pub fn spawn_usbpcap_stream_with_exe(
+    exe: &Path,
+    hub_dev: &str,
+    backend: Arc<dyn MidiPortBackend>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<tokio::task::JoinHandle<Result<usize, BridgeError>>, BridgeError> {
+    spawn_usbpcap_stream_filtered(exe, hub_dev, None, false, backend, shutdown_rx)
 }
 
 /// Spawns `USBPcapCMD -d <hub_dev> -A -o -` using dynamic binary discovery and streams MIDI traffic.
@@ -260,6 +376,17 @@ pub fn start_usbpcap_capture(
     backend: Arc<dyn MidiPortBackend>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(PathBuf, Vec<StrBuf>), BridgeError> {
+    start_usbpcap_capture_filtered(raw_target, None, false, backend, shutdown_rx)
+}
+
+/// Starts live `USBPcap` capture with optional single-device filter and realtime suppression.
+pub fn start_usbpcap_capture_filtered(
+    raw_target: &str,
+    dev_addr: Option<u16>,
+    ignore_realtime: bool,
+    backend: Arc<dyn MidiPortBackend>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(PathBuf, Vec<StrBuf>), BridgeError> {
     let target = normalize_usbpcap_target(raw_target);
     let (exe, ifs) = list_usbpcap_interfaces()?;
     if target == "auto" {
@@ -271,9 +398,11 @@ pub fn start_usbpcap_capture(
         }
         let mut active_hubs = Vec::with_capacity(ifs.len());
         for iface in ifs {
-            let task = spawn_usbpcap_stream_with_exe(
+            let task = spawn_usbpcap_stream_filtered(
                 &exe,
                 &iface.path,
+                dev_addr,
+                ignore_realtime,
                 Arc::clone(&backend),
                 shutdown_rx.clone(),
             )?;
@@ -282,7 +411,14 @@ pub fn start_usbpcap_capture(
         }
         return Ok((exe, active_hubs));
     }
-    let task = spawn_usbpcap_stream_with_exe(&exe, &target, backend, shutdown_rx)?;
+    let task = spawn_usbpcap_stream_filtered(
+        &exe,
+        &target,
+        dev_addr,
+        ignore_realtime,
+        backend,
+        shutdown_rx,
+    )?;
     drop(task);
     Ok((exe, vec![target]))
 }

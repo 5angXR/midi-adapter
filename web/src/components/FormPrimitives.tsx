@@ -1,7 +1,43 @@
-import type { ReactElement } from "react";
+import type { ReactElement, ReactNode } from "react";
 import { createElement } from "react";
 
 import { getFirstFile, isNumNaN } from "../utils/platform";
+
+export function FieldBox(props: {
+  label: string;
+  hint?: string;
+  children: ReactNode;
+}): ReactElement {
+  return (
+    <div className="field-box">
+      <span className="field-label">{props.label}</span>
+      {props.children}
+      {props.hint !== undefined && props.hint !== "" && (
+        <span className="field-hint">{props.hint}</span>
+      )}
+    </div>
+  );
+}
+
+export function CheckToggle(props: {
+  checked: boolean;
+  label: string;
+  onToggle: (next: boolean) => void;
+}): ReactElement {
+  return (
+    <label className="check-toggle">
+      <input
+        type="checkbox"
+        checked={props.checked}
+        onChange={(evt): void => {
+          // ast-grep-ignore: tsx-naming-current
+          props.onToggle(evt.currentTarget.checked);
+        }}
+      />
+      <span>{props.label}</span>
+    </label>
+  );
+}
 
 export function RangeInput(props: {
   min: number;
@@ -107,14 +143,20 @@ export function ActionBtn(props: {
   className: string;
   label: string;
   title: string;
+  bgColor?: string | undefined;
   onClick: () => void;
 }): ReactElement {
+  const inlineStyle =
+    props.bgColor !== undefined
+      ? { backgroundColor: props.bgColor, borderColor: props.bgColor }
+      : undefined;
   return createElement(
     "button",
     {
       type: "button",
       className: props.className,
       title: props.title,
+      style: inlineStyle,
       onClick: props.onClick,
     },
     props.label,

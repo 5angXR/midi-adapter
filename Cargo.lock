@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "adapter_bridge"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "adapter_core",
  "adapter_infer",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "adapter_core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libm",
  "proptest",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "adapter_infer"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "adapter_core",
  "libm",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "adapter_router"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "adapter_core",
  "serde",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "adapter_wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "adapter_core",
  "adapter_infer",

@@ -37,15 +37,33 @@ pub enum PcapFormat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedMidiEvt {
     pub dir: UsbDir,
+    pub bus: u16,
+    pub dev_addr: u16,
     pub ts_us: u64,
     pub cable: u8,
     pub bytes: Vec<u8>,
 }
 
+/// Endpoint identity used to isolate interleaved USB-MIDI SysEx transfers across devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct UsbEpKey {
+    dir: UsbDir,
+    bus: u16,
+    dev_addr: u16,
+    cable: u8,
+}
+
 /// Stateful USB-MIDI 4-byte Event Packet reassembler (`#![no_std]`).
 #[derive(Debug, Clone, Default)]
 pub struct UsbMidiReassembler {
-    sysex_bufs: BTreeMap<(UsbDir, u8), Vec<u8>>,
+    sysex_bufs: BTreeMap<UsbEpKey, Vec<u8>>,
+}
+
+struct UrbSlice<'a> {
+    dir: UsbDir,
+    bus: u16,
+    dev_addr: u16,
+    payload: &'a [u8],
 }
 
 impl UsbMidiReassembler {
@@ -56,12 +74,25 @@ impl UsbMidiReassembler {
         }
     }
 
-    /// Consumes a raw USB transfer payload of 4-byte USB-MIDI Event Packets.
-    /// Rejects transfers whose length or packet invariants do not conform to USB-MIDI 1.0,
-    /// preventing non-MIDI USB bulk devices from polluting captures.
+    /// Consumes a raw USB transfer payload without explicit USB bus/address metadata.
     pub fn push_usb_payload(
         &mut self,
         dir: UsbDir,
+        ts_us: u64,
+        payload: &[u8],
+        out: &mut Vec<CapturedMidiEvt>,
+    ) {
+        self.push_usb_urb(dir, 0, 0, ts_us, payload, out);
+    }
+
+    /// Consumes a raw USB transfer payload of 4-byte USB-MIDI Event Packets scoped to `(bus, dev_addr)`.
+    /// Rejects transfers whose length or packet invariants do not conform to USB-MIDI 1.0,
+    /// preventing non-MIDI USB bulk devices from polluting captures.
+    pub fn push_usb_urb(
+        &mut self,
+        dir: UsbDir,
+        bus: u16,
+        dev_addr: u16,
         ts_us: u64,
         payload: &[u8],
         out: &mut Vec<CapturedMidiEvt>,
@@ -76,9 +107,15 @@ impl UsbMidiReassembler {
         for pkt in chunks {
             let cable = (pkt[0] >> 4) & 0x0F;
             let cin = pkt[0] & 0x0F;
+            let key = UsbEpKey {
+                dir,
+                bus,
+                dev_addr,
+                cable,
+            };
             match cin {
                 0x04 => {
-                    let buf = self.sysex_bufs.entry((dir, cable)).or_default();
+                    let buf = self.sysex_bufs.entry(key).or_default();
                     if pkt[1] == 0xF0 {
                         buf.clear();
                     }
@@ -86,32 +123,40 @@ impl UsbMidiReassembler {
                 }
                 0x05 => {
                     if pkt[1] == 0xF7 {
-                        self.finish_sysex(dir, cable, ts_us, &[pkt[1]], out);
+                        self.finish_sysex(key, ts_us, &[pkt[1]], out);
                     } else {
                         out.push(CapturedMidiEvt {
                             dir,
+                            bus,
+                            dev_addr,
                             ts_us,
                             cable,
                             bytes: pkt[1..2].to_vec(),
                         });
                     }
                 }
-                0x06 => self.finish_sysex(dir, cable, ts_us, &pkt[1..3], out),
-                0x07 => self.finish_sysex(dir, cable, ts_us, &pkt[1..4], out),
+                0x06 => self.finish_sysex(key, ts_us, &pkt[1..3], out),
+                0x07 => self.finish_sysex(key, ts_us, &pkt[1..4], out),
                 0x02 | 0x0C | 0x0D => out.push(CapturedMidiEvt {
                     dir,
+                    bus,
+                    dev_addr,
                     ts_us,
                     cable,
                     bytes: pkt[1..3].to_vec(),
                 }),
                 0x03 | 0x08 | 0x09 | 0x0A | 0x0B | 0x0E => out.push(CapturedMidiEvt {
                     dir,
+                    bus,
+                    dev_addr,
                     ts_us,
                     cable,
                     bytes: pkt[1..4].to_vec(),
                 }),
                 0x0F => out.push(CapturedMidiEvt {
                     dir,
+                    bus,
+                    dev_addr,
                     ts_us,
                     cable,
                     bytes: pkt[1..2].to_vec(),
@@ -123,19 +168,20 @@ impl UsbMidiReassembler {
 
     fn finish_sysex(
         &mut self,
-        dir: UsbDir,
-        cable: u8,
+        key: UsbEpKey,
         ts_us: u64,
         tail: &[u8],
         out: &mut Vec<CapturedMidiEvt>,
     ) {
-        let mut msg = self.sysex_bufs.remove(&(dir, cable)).unwrap_or_default();
+        let mut msg = self.sysex_bufs.remove(&key).unwrap_or_default();
         msg.extend_from_slice(tail);
         if msg.first() == Some(&0xF0) && msg.last() == Some(&0xF7) {
             out.push(CapturedMidiEvt {
-                dir,
+                dir: key.dir,
+                bus: key.bus,
+                dev_addr: key.dev_addr,
                 ts_us,
-                cable,
+                cable: key.cable,
                 bytes: msg,
             });
         }
@@ -202,8 +248,8 @@ fn parse_classic_pcap(data: &[u8]) -> Result<Vec<CapturedMidiEvt>, CoreError> {
         } else {
             ts_sec.saturating_mul(1_000_000) + ts_frac
         };
-        if let Some((dir, payload)) = extract_urb_payload(linktype, &data[off..end]) {
-            reasm.push_usb_payload(dir, ts_us, payload, &mut out);
+        if let Some(urb) = extract_urb_payload(linktype, &data[off..end]) {
+            reasm.push_usb_urb(urb.dir, urb.bus, urb.dev_addr, ts_us, urb.payload, &mut out);
         }
         off = end;
     }
@@ -292,9 +338,9 @@ fn handle_pcapng_block(
                 )));
             }
             if let Some(&linktype) = linktypes.get(iface_id)
-                && let Some((dir, payload)) = extract_urb_payload(linktype, &body[20..20 + cap_len])
+                && let Some(urb) = extract_urb_payload(linktype, &body[20..20 + cap_len])
             {
-                reasm.push_usb_payload(dir, ts_us, payload, out);
+                reasm.push_usb_urb(urb.dir, urb.bus, urb.dev_addr, ts_us, urb.payload, out);
             }
         }
         PCAPNG_SPB => {
@@ -307,9 +353,9 @@ fn handle_pcapng_block(
                 .map_err(|_| CoreError::PcapParseErr(StrBuf::from("SPB overflow")))?;
             let avail = pkt_len.min(body.len() - 4);
             if let Some(&linktype) = linktypes.first()
-                && let Some((dir, payload)) = extract_urb_payload(linktype, &body[4..4 + avail])
+                && let Some(urb) = extract_urb_payload(linktype, &body[4..4 + avail])
             {
-                reasm.push_usb_payload(dir, 0, payload, out);
+                reasm.push_usb_urb(urb.dir, urb.bus, urb.dev_addr, 0, urb.payload, out);
             }
         }
         _ => {}
@@ -317,7 +363,7 @@ fn handle_pcapng_block(
     Ok(())
 }
 
-fn extract_urb_payload(linktype: u32, pkt: &[u8]) -> Option<(UsbDir, &[u8])> {
+fn extract_urb_payload(linktype: u32, pkt: &[u8]) -> Option<UrbSlice<'_>> {
     match linktype {
         LINKTYPE_USBPCAP => extract_usbpcap(pkt),
         LINKTYPE_USB_LINUX_MMAPPED => extract_usbmon_mmap(pkt),
@@ -345,7 +391,7 @@ fn is_valid_usb_midi_pkt(pkt: &[u8; 4]) -> bool {
     }
 }
 
-fn extract_usbpcap(pkt: &[u8]) -> Option<(UsbDir, &[u8])> {
+fn extract_usbpcap(pkt: &[u8]) -> Option<UrbSlice<'_>> {
     if pkt.len() < 27 {
         return None;
     }
@@ -359,6 +405,8 @@ fn extract_usbpcap(pkt: &[u8]) -> Option<(UsbDir, &[u8])> {
         return None;
     }
     let info = pkt[16];
+    let bus = u16::from_le_bytes([pkt[17], pkt[18]]);
+    let dev_addr = u16::from_le_bytes([pkt[19], pkt[20]]);
     let endpoint = pkt[21];
     let is_in = (endpoint & 0x80) != 0;
     let is_pdo_to_fdo = (info & 0x01) != 0;
@@ -374,10 +422,15 @@ fn extract_usbpcap(pkt: &[u8]) -> Option<(UsbDir, &[u8])> {
     if end <= hdr_len {
         return None;
     }
-    Some((dir, &pkt[hdr_len..end]))
+    Some(UrbSlice {
+        dir,
+        bus,
+        dev_addr,
+        payload: &pkt[hdr_len..end],
+    })
 }
 
-fn extract_usbmon_mmap(pkt: &[u8]) -> Option<(UsbDir, &[u8])> {
+fn extract_usbmon_mmap(pkt: &[u8]) -> Option<UrbSlice<'_>> {
     if pkt.len() <= 64 {
         return None;
     }
@@ -387,6 +440,8 @@ fn extract_usbmon_mmap(pkt: &[u8]) -> Option<(UsbDir, &[u8])> {
     if xfer_type != 1 && xfer_type != 3 {
         return None;
     }
+    let dev_addr = u16::from(pkt[11]);
+    let bus = u16::from_le_bytes([pkt[12], pkt[13]]);
     let is_in = (epnum & 0x80) != 0;
     // Keep only payload-carrying URB events: OUT submit ('S') and IN complete ('C').
     let dir = match (is_in, evt_type) {
@@ -399,7 +454,12 @@ fn extract_usbmon_mmap(pkt: &[u8]) -> Option<(UsbDir, &[u8])> {
     if end <= 64 {
         return None;
     }
-    Some((dir, &pkt[64..end]))
+    Some(UrbSlice {
+        dir,
+        bus,
+        dev_addr,
+        payload: &pkt[64..end],
+    })
 }
 
 /// Incremental `#![no_std]` streaming parser for live `USBPcapCMD` / `usbmon` pipes.
@@ -526,8 +586,8 @@ fn drain_classic(
         } else {
             ts_sec.saturating_mul(1_000_000) + ts_frac
         };
-        if let Some((dir, payload)) = extract_urb_payload(linktype, &buf[off + 16..end]) {
-            reasm.push_usb_payload(dir, ts_us, payload, out);
+        if let Some(urb) = extract_urb_payload(linktype, &buf[off + 16..end]) {
+            reasm.push_usb_urb(urb.dir, urb.bus, urb.dev_addr, ts_us, urb.payload, out);
         }
         off = end;
     }

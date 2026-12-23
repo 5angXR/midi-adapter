@@ -7,9 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::BridgeError;
 use crate::mitm::{MidiPortList, PortConnectCfg};
+use crate::pcap_pipe::{UsbpcapDev, UsbpcapIf};
 
-/// Binary WebSocket header length: `[dir: u8, cable: u8, ts_us_be: u64]`.
-pub const BIN_WS_HDR_LEN: usize = 10;
+/// Binary WebSocket header length: `[dir: u8, cable: u8, bus_be: u16, dev_addr_be: u16, ts_us_be: u64]`.
+pub const BIN_WS_HDR_LEN: usize = 14;
 
 /// Direction tag for binary WebSocket MIDI stream frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,15 +38,26 @@ impl WireDir {
 pub struct BinWsFrame {
     pub dir: WireDir,
     pub cable: u8,
+    pub bus: u16,
+    pub dev_addr: u16,
     pub ts_us: u64,
     pub midi: Vec<u8>,
 }
 
-/// Encodes a directional MIDI frame with a 10-byte big-endian header.
-pub fn encode_bin_ws_frame(dir: WireDir, cable: u8, ts_us: u64, midi: &[u8]) -> Vec<u8> {
+/// Encodes a directional MIDI frame with a 14-byte big-endian header including USB `(bus, dev_addr)`.
+pub fn encode_bin_ws_frame(
+    dir: WireDir,
+    cable: u8,
+    bus: u16,
+    dev_addr: u16,
+    ts_us: u64,
+    midi: &[u8],
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(BIN_WS_HDR_LEN + midi.len());
     out.push(dir as u8);
     out.push(cable);
+    out.extend_from_slice(&bus.to_be_bytes());
+    out.extend_from_slice(&dev_addr.to_be_bytes());
     out.extend_from_slice(&ts_us.to_be_bytes());
     out.extend_from_slice(midi);
     out
@@ -58,16 +70,37 @@ pub fn decode_bin_ws_frame(raw: &[u8]) -> Result<BinWsFrame, BridgeError> {
     }
     let dir = WireDir::from_u8(raw[0])?;
     let cable = raw[1];
-    let ts_bytes: [u8; 8] = raw[2..10]
+    let bus_bytes: [u8; 2] = raw[2..4]
         .try_into()
         .map_err(|_| BridgeError::Core(CoreError::MalformedPayload))?;
-    let ts_us = u64::from_be_bytes(ts_bytes);
+    let dev_bytes: [u8; 2] = raw[4..6]
+        .try_into()
+        .map_err(|_| BridgeError::Core(CoreError::MalformedPayload))?;
+    let ts_bytes: [u8; 8] = raw[6..14]
+        .try_into()
+        .map_err(|_| BridgeError::Core(CoreError::MalformedPayload))?;
     Ok(BinWsFrame {
         dir,
         cable,
-        ts_us,
+        bus: u16::from_be_bytes(bus_bytes),
+        dev_addr: u16::from_be_bytes(dev_bytes),
+        ts_us: u64::from_be_bytes(ts_bytes),
         midi: raw[BIN_WS_HDR_LEN..].to_vec(),
     })
+}
+
+/// Snapshot of bridge USBPcap discovery and active live capture/recording status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbpcapStateEvt {
+    pub bridge_ver: StrBuf,
+    pub available: bool,
+    pub exe_path: StrBuf,
+    pub hubs: Vec<UsbpcapIf>,
+    pub devs: Vec<UsbpcapDev>,
+    pub active_desc: StrBuf,
+    pub record_path: Option<StrBuf>,
+    pub recorded_frames: u64,
+    pub note: StrBuf,
 }
 
 /// Control commands sent as JSON text frames from Web workbench to `adapter_bridge`.
@@ -82,6 +115,14 @@ pub enum ClientCmd {
         cfg: PortConnectCfg,
     },
     DisconnectPorts,
+    ListUsbpcap,
+    StartUsbpcap {
+        hub: StrBuf,
+        dev_addr: Option<u16>,
+        record_path: Option<StrBuf>,
+        ignore_realtime: bool,
+    },
+    StopUsbpcap,
     LoadSpec {
         toml: StrBuf,
     },
@@ -115,6 +156,7 @@ pub enum ClientCmd {
 pub enum ServerEvt {
     Pong,
     PortList(MidiPortList),
+    UsbpcapState(UsbpcapStateEvt),
     StateSnap {
         devs: Vec<DevSnap>,
         routes: Vec<RouteRule>,

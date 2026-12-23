@@ -1,13 +1,13 @@
 import type { ReactElement } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { CapturePanel } from "./components/CapturePanel";
 import { ConsoleAndRouter } from "./components/ConsoleAndRouter";
-import { ActionBtn, SelectInput, TextInput } from "./components/FormPrimitives";
+import { ActionBtn, FieldBox, SelectInput, TextInput } from "./components/FormPrimitives";
 import { GuidePanel } from "./components/GuidePanel";
 import { LearningWorkbench } from "./components/LearningWorkbench";
 import { TransactionWorkbench } from "./components/TransactionWorkbench";
 import { WasmClient } from "./engine/wasmClient";
-import { DEMO_AMP_SPEC_TOML, DEMO_PEDAL_SPEC_TOML } from "./presets/demoSpec";
 import { BleMidiTransport } from "./transport/bleMidi";
 import { BridgeWsClient } from "./transport/bridgeWs";
 import type { WebMidiPorts } from "./transport/webMidi";
@@ -15,40 +15,82 @@ import { WebMidiTransport } from "./transport/webMidi";
 import type {
   BridgeServerEvt,
   CapturedLogEntry,
+  CaptureFilterCfg,
   DevSnap,
   MidiPortListDto,
   MidiSpec,
   RouteRule,
   TxProgressSnap,
   TxRunMode,
+  UsbpcapStateDto,
 } from "./types/protocol";
 import { getSpecDev } from "./types/protocol";
 import {
   arrLen,
   deleteSpecFromStorage,
   errToText,
+  hexToBytes,
   loadSavedSpecs,
   mapEntries,
   readRef,
   readUrlParam,
   saveSpecToStorage,
   startRoutingClock,
+  u8Len,
   writeRef,
 } from "./utils/platform";
 
+const APP_VER = "0.3.0";
+
+function matchesPrefix(bytes: readonly number[], prefixHex: string): boolean {
+  const clean = prefixHex.trim();
+  if (clean === "") {
+    return true;
+  }
+  try {
+    const expected = hexToBytes(clean);
+    if (arrLen(bytes) < u8Len(expected)) {
+      return false;
+    }
+    for (let idx = 0; idx < u8Len(expected); idx += 1) {
+      if (bytes[idx] !== expected[idx]) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
+
 export function App(): ReactElement {
   const [wasm, setWasm] = useState<WasmClient | null>(null);
-  const [activeView, setActiveView] = useState<"learn" | "tx" | "console" | "guide">("console");
+  const [savedSpecs, setSavedSpecs] = useState<Record<string, string>>(() => loadSavedSpecs());
+  const [activeTab, setActiveTab] = useState<"capture" | "learn" | "console" | "guide">(() =>
+    arrLen(mapEntries(loadSavedSpecs())) > 0 ? "console" : "capture",
+  );
+  const [learnMode, setLearnMode] = useState<"tx" | "param">("tx");
+  const [showConn, setShowConn] = useState<boolean>(false);
+
   const [specs, setSpecs] = useState<readonly MidiSpec[]>([]);
   const [snaps, setSnaps] = useState<readonly DevSnap[]>([]);
   const [routes, setRoutes] = useState<readonly RouteRule[]>([]);
-  const [savedSpecs, setSavedSpecs] = useState<Record<string, string>>(() => loadSavedSpecs());
   const [pendingCnt, setPendingCnt] = useState<number>(0);
-  const [tomlDraft, setTomlDraft] = useState<string>(DEMO_AMP_SPEC_TOML);
+  const [tomlDraft, setTomlDraft] = useState<string>("");
+
   const [captureLog, setCaptureLog] = useState<readonly CapturedLogEntry[]>([]);
   const [capturePhase, setCapturePhase] = useState<"idle" | "quiet" | "action">("idle");
+  const [filterCfg, setFilterCfg] = useState<CaptureFilterCfg>({
+    src_label: "",
+    dir: "all",
+    msg_kind: "all",
+    sysex_prefix: "",
+    hide_realtime: true,
+  });
+
   const [txSnap, setTxSnap] = useState<TxProgressSnap | null>(null);
   const [txStatusNote, setTxStatusNote] = useState<string>("");
+
   const [bridgeAddr, setBridgeAddr] = useState<string>(
     () => readUrlParam("bridge") || "127.0.0.1:17440",
   );
@@ -58,9 +100,10 @@ export function App(): ReactElement {
   const [selDevIn, setSelDevIn] = useState<string>("");
   const [selDevOut, setSelDevOut] = useState<string>("");
   const [selCtrlIn, setSelCtrlIn] = useState<string>("");
-  const [boundDevId, setBoundDevId] = useState<string>("generic-amp-v1");
-  const [boundCtrlId, setBoundCtrlId] = useState<string>("foot-pedal-v1");
+  const [boundDevId, setBoundDevId] = useState<string>("");
+  const [boundCtrlId, setBoundCtrlId] = useState<string>("");
   const [bridgePorts, setBridgePorts] = useState<MidiPortListDto | null>(null);
+  const [usbpcapState, setUsbpcapState] = useState<UsbpcapStateDto | null>(null);
   const [brHwIn, setBrHwIn] = useState<string>("");
   const [brHwOut, setBrHwOut] = useState<string>("");
   const [brHostIn, setBrHostIn] = useState<string>("");
@@ -73,8 +116,8 @@ export function App(): ReactElement {
   const seqRef = useRef<number>(0);
   const wasmRef = useRef<WasmClient | null>(null);
   const boundIdsRef = useRef<{ devId: string; ctrlId: string }>({
-    devId: "generic-amp-v1",
-    ctrlId: "foot-pedal-v1",
+    devId: "",
+    ctrlId: "",
   });
 
   useEffect((): void => {
@@ -108,14 +151,21 @@ export function App(): ReactElement {
           sendWireFrame(new Uint8Array(resp.send_bytes));
         }
       } else if (resp.status === "err") {
-        setTxStatusNote(`Runner error: ${resp.detail}`);
+        setTxStatusNote(`执行错误: ${resp.detail}`);
       }
     },
     [sendWireFrame],
   );
 
   const recordInboundBytes = useCallback(
-    (bytes: Uint8Array, sourceDevId: string, dir: "Host -> Dev" | "Dev -> Host"): void => {
+    (
+      bytes: Uint8Array,
+      sourceDevId: string,
+      dir: "Host -> Dev" | "Dev -> Host",
+      bus: number,
+      devAddr: number,
+      srcLabel: string,
+    ): void => {
       const arr = Array.from(bytes);
       const phase = readRef(phaseRef);
       if (phase === "quiet" || phase === "action") {
@@ -124,6 +174,9 @@ export function App(): ReactElement {
         const entry: CapturedLogEntry = {
           seq: nextSeq,
           ts_ms: Date.now(),
+          bus,
+          dev_addr: devAddr,
+          src_label: srcLabel,
           dir,
           phase,
           bytes: arr,
@@ -156,10 +209,17 @@ export function App(): ReactElement {
   const connectBridge = useCallback(
     (addr: string, token: string): void => {
       readRef(bridgeRef).connect(addr, token, {
-        onStatus: setConnStatus,
+        onStatus: (status: string): void => {
+          setConnStatus(status);
+          if (status === "connected") {
+            setShowConn(false);
+          }
+        },
         onEvt: (evt: BridgeServerEvt): void => {
           if (evt.type === "port_list") {
             setBridgePorts(evt);
+          } else if (evt.type === "usbpcap_state") {
+            setUsbpcapState(evt);
           } else if (evt.type === "state_snap") {
             setSnaps(evt.devs);
             setRoutes(evt.routes);
@@ -169,7 +229,15 @@ export function App(): ReactElement {
         },
         onBin: (evt): void => {
           const dirLabel = evt.dir === "HostToDev" ? "Host -> Dev" : "Dev -> Host";
-          recordInboundBytes(evt.bytes, readRef(boundIdsRef).devId, dirLabel);
+          const srcLabel = evt.devAddr > 0 ? `USB ${evt.bus}:${evt.devAddr}` : "BridgeMIDI";
+          recordInboundBytes(
+            evt.bytes,
+            readRef(boundIdsRef).devId,
+            dirLabel,
+            evt.bus,
+            evt.devAddr,
+            srcLabel,
+          );
         },
       });
     },
@@ -185,12 +253,8 @@ export function App(): ReactElement {
         }
         setWasm(client);
         const stored = mapEntries(loadSavedSpecs());
-        const initTomls =
-          arrLen(stored) > 0
-            ? stored.map(([, toml]) => toml)
-            : [DEMO_AMP_SPEC_TOML, DEMO_PEDAL_SPEC_TOML];
         const loadedSpecs: MidiSpec[] = [];
-        for (const toml of initTomls) {
+        for (const [, toml] of stored) {
           const res = client.loadSpec(toml);
           if (res.status === "spec_loaded") {
             loadedSpecs.push(res.spec);
@@ -202,6 +266,10 @@ export function App(): ReactElement {
         const firstSpec = loadedSpecs[0];
         if (firstSpec !== undefined) {
           setBoundDevId(getSpecDev(firstSpec).id);
+          const firstToml = stored[0]?.[1];
+          if (firstToml !== undefined) {
+            setTomlDraft(firstToml);
+          }
         }
         const urlBridge = readUrlParam("bridge");
         const urlToken = readUrlParam("token");
@@ -246,8 +314,10 @@ export function App(): ReactElement {
           inId,
           outId,
           ctrlId,
-          (bytes): void => recordInboundBytes(bytes, readRef(boundIdsRef).devId, "Dev -> Host"),
-          (bytes): void => recordInboundBytes(bytes, readRef(boundIdsRef).ctrlId, "Host -> Dev"),
+          (bytes): void =>
+            recordInboundBytes(bytes, readRef(boundIdsRef).devId, "Dev -> Host", 0, 0, "WebMIDI"),
+          (bytes): void =>
+            recordInboundBytes(bytes, readRef(boundIdsRef).ctrlId, "Host -> Dev", 0, 0, "WebCtrl"),
         );
       } catch (err) {
         setConnStatus(`webmidi bind err: ${errToText(err)}`);
@@ -268,6 +338,7 @@ export function App(): ReactElement {
       setSelDevOut(firstOut);
       applyWebMidiBind(firstIn, firstOut, selCtrlIn);
       setConnStatus(`webmidi (${arrLen(ports.inputs)} in / ${arrLen(ports.outputs)} out)`);
+      setShowConn(true);
     } catch (err) {
       setConnStatus(`webmidi err: ${errToText(err)}`);
     }
@@ -276,7 +347,7 @@ export function App(): ReactElement {
   const handleConnectBleMidi = async (): Promise<void> => {
     try {
       await readRef(bleRef).connect((bytes): void => {
-        recordInboundBytes(bytes, readRef(boundIdsRef).devId, "Dev -> Host");
+        recordInboundBytes(bytes, readRef(boundIdsRef).devId, "Dev -> Host", 0, 0, "BLE-MIDI");
       });
       setConnStatus("ble-midi connected");
     } catch (err) {
@@ -299,6 +370,13 @@ export function App(): ReactElement {
     if (connStatus === "connected") {
       readRef(bridgeRef).sendCmd({ type: "load_spec", toml });
     }
+  };
+
+  const handleSaveAndOpenConsole = (devId: string, toml: string): void => {
+    setSavedSpecs(saveSpecToStorage(devId, toml));
+    setTomlDraft(toml);
+    handleLoadToml(toml);
+    setActiveTab("console");
   };
 
   const handleParamChange = (devId: string, paramId: string, rawVal: number): void => {
@@ -352,6 +430,26 @@ export function App(): ReactElement {
     }
   };
 
+  const handleRequestSnapshot = (devId: string): void => {
+    if (wasm === null) {
+      return;
+    }
+    const resp = wasm.requestSnapshot(devId);
+    if (resp.status === "outbound") {
+      for (const frame of resp.frames) {
+        sendWireFrame(new Uint8Array(frame.bytes));
+      }
+    }
+  };
+
+  const handleStartQuiet = (): void => {
+    setCaptureLog((prev) => prev.filter((item) => item.phase !== "quiet"));
+    setCapturePhase("quiet");
+    window.setTimeout((): void => {
+      setCapturePhase((curr) => (curr === "quiet" ? "idle" : curr));
+    }, 3000);
+  };
+
   const handleStartTx = (
     toml: string,
     txId: string,
@@ -375,241 +473,294 @@ export function App(): ReactElement {
     if (wasm === null) {
       return;
     }
-    handleTxResp(wasm.txAbort("Aborted by user"));
+    handleTxResp(wasm.txAbort("用户手动中止"));
   };
 
-  const handleRequestSnapshot = (devId: string): void => {
-    if (wasm === null) {
-      return;
-    }
-    const resp = wasm.requestSnapshot(devId);
-    if (resp.status === "outbound") {
-      for (const frame of resp.frames) {
-        sendWireFrame(new Uint8Array(frame.bytes));
+  const filteredCaptureLog = useMemo((): readonly CapturedLogEntry[] => {
+    return captureLog.filter((item) => {
+      if (filterCfg.hide_realtime && arrLen(item.bytes) === 1 && (item.bytes[0] ?? 0) >= 0xf8) {
+        return false;
       }
-    }
-  };
-
-  const handleStartQuiet = (): void => {
-    setCaptureLog((prev) => prev.filter((item) => item.phase !== "quiet"));
-    setCapturePhase("quiet");
-    window.setTimeout((): void => {
-      setCapturePhase((curr) => (curr === "quiet" ? "idle" : curr));
-    }, 3000);
-  };
+      if (filterCfg.src_label !== "" && item.src_label !== filterCfg.src_label) {
+        return false;
+      }
+      if (filterCfg.dir === "h2d" && item.dir !== "Host -> Dev") {
+        return false;
+      }
+      if (filterCfg.dir === "d2h" && item.dir !== "Dev -> Host") {
+        return false;
+      }
+      if (filterCfg.msg_kind === "sysex" && item.bytes[0] !== 0xf0) {
+        return false;
+      }
+      if (filterCfg.msg_kind === "channel" && item.bytes[0] === 0xf0) {
+        return false;
+      }
+      if (
+        filterCfg.sysex_prefix.trim() !== "" &&
+        !matchesPrefix(item.bytes, filterCfg.sysex_prefix)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [captureLog, filterCfg]);
 
   const specIdOpts = specs.map((spec) => {
     const id = getSpecDev(spec).id;
     return { val: id, label: id };
   });
 
+  const connLabel =
+    connStatus === "connected"
+      ? `本地桥接已连接${usbpcapState !== null ? ` (bridge v${usbpcapState.bridge_ver})` : ""}`
+      : connStatus === "standalone"
+        ? "纯网页模式"
+        : connStatus;
+
   return (
     <div className="app-shell">
       <header className="top-bar">
-        <div>
+        <div className="brand-box">
           <h1>midi_adapter</h1>
-          <span className="muted">Mode: {connStatus}</span>
+          <span className="ver-pill">v{APP_VER}</span>
+          <span className={connStatus === "connected" ? "conn-pill live" : "conn-pill"}>
+            {connLabel}
+          </span>
         </div>
+
+        <nav className="step-tabs">
+          <ActionBtn
+            className={activeTab === "capture" ? "btn btn-primary" : "btn btn-secondary"}
+            label="1. 抓包与过滤"
+            title="连接设备, USB 旁路抓包, 按设备过滤"
+            onClick={(): void => setActiveTab("capture")}
+          />
+          <ActionBtn
+            className={activeTab === "learn" ? "btn btn-primary" : "btn btn-secondary"}
+            label="2. 协议学习"
+            title="标注字段并运行学习器生成 .midispec.toml"
+            onClick={(): void => setActiveTab("learn")}
+          />
+          <ActionBtn
+            className={activeTab === "console" ? "btn btn-primary" : "btn btn-secondary"}
+            label="3. 控制与回放"
+            title="加载配置, 控制参数, Dry-Run/单步/连续安全执行"
+            onClick={(): void => setActiveTab("console")}
+          />
+        </nav>
+
         <div className="row-gap">
           <ActionBtn
-            className={activeView === "console" ? "btn btn-primary" : "btn btn-secondary"}
-            label="Console & Router"
-            title="Switch to console and routing view"
-            onClick={(): void => setActiveView("console")}
+            className={showConn ? "btn btn-accent" : "btn btn-secondary"}
+            label="连接设置"
+            title="展开或收起 WebMIDI 与本地桥接设置"
+            onClick={(): void => setShowConn(!showConn)}
           />
           <ActionBtn
-            className={activeView === "learn" ? "btn btn-primary" : "btn btn-secondary"}
-            label="Protocol Learning"
-            title="Switch to guided protocol learning view"
-            onClick={(): void => setActiveView("learn")}
-          />
-          <ActionBtn
-            className={activeView === "tx" ? "btn btn-primary" : "btn btn-secondary"}
-            label="Transactions & FW"
-            title="Byte annotator, registered transaction/chunk learners, and safe Transaction Runner"
-            onClick={(): void => setActiveView("tx")}
-          />
-          <ActionBtn
-            className={activeView === "guide" ? "btn btn-primary" : "btn btn-secondary"}
-            label="Guide"
-            title="Open built-in quick start guide"
-            onClick={(): void => setActiveView("guide")}
-          />
-          <ActionBtn
-            className="btn btn-secondary"
-            label="WebMIDI"
-            title="Enable browser WebMIDI ports"
-            onClick={(): void => void handleConnectWebMidi()}
-          />
-          <ActionBtn
-            className="btn btn-secondary"
-            label="BLE-MIDI"
-            title="Connect Bluetooth LE MIDI device"
-            onClick={(): void => void handleConnectBleMidi()}
-          />
-          <TextInput
-            currVal={bridgeAddr}
-            placeholder="127.0.0.1:17440"
-            onValChange={setBridgeAddr}
-          />
-          <TextInput
-            currVal={bridgeToken}
-            placeholder="bridge token"
-            onValChange={setBridgeToken}
-          />
-          <ActionBtn
-            className="btn btn-accent"
-            label="Connect Bridge"
-            title="Connect local adapter_bridge daemon"
-            onClick={(): void => connectBridge(bridgeAddr, bridgeToken)}
+            className={activeTab === "guide" ? "btn btn-primary" : "btn btn-secondary"}
+            label="? 使用指引"
+            title="查看 3 步快速上手说明"
+            onClick={(): void => setActiveTab("guide")}
           />
         </div>
       </header>
 
-      {webPorts !== null && (
-        <div className="sub-bar">
-          <span className="muted">WebMIDI Ports:</span>
-          <SelectInput
-            currVal={selDevIn}
-            opts={[
-              { val: "", label: "Dev In (none)" },
-              ...webPorts.inputs.map((p) => ({ val: p.id, label: `In: ${p.name}` })),
-            ]}
-            onValChange={(val): void => {
-              setSelDevIn(val);
-              applyWebMidiBind(val, selDevOut, selCtrlIn);
-            }}
-          />
-          <SelectInput
-            currVal={selDevOut}
-            opts={[
-              { val: "", label: "Dev Out (none)" },
-              ...webPorts.outputs.map((p) => ({ val: p.id, label: `Out: ${p.name}` })),
-            ]}
-            onValChange={(val): void => {
-              setSelDevOut(val);
-              applyWebMidiBind(selDevIn, val, selCtrlIn);
-            }}
-          />
-          <SelectInput
-            currVal={selCtrlIn}
-            opts={[
-              { val: "", label: "Ctrl In (optional)" },
-              ...webPorts.inputs.map((p) => ({ val: p.id, label: `Ctrl: ${p.name}` })),
-            ]}
-            onValChange={(val): void => {
-              setSelCtrlIn(val);
-              applyWebMidiBind(selDevIn, selDevOut, val);
-            }}
-          />
-          {arrLen(specIdOpts) > 0 && (
-            <>
-              <SelectInput currVal={boundDevId} opts={specIdOpts} onValChange={setBoundDevId} />
-              <SelectInput currVal={boundCtrlId} opts={specIdOpts} onValChange={setBoundCtrlId} />
-            </>
-          )}
-        </div>
-      )}
+      {showConn && (
+        <section className="conn-drawer">
+          <div className="form-grid">
+            <FieldBox label="本地桥接地址 (WebSocket)">
+              <TextInput
+                currVal={bridgeAddr}
+                placeholder="127.0.0.1:17440"
+                onValChange={setBridgeAddr}
+              />
+            </FieldBox>
+            <FieldBox label="桥接认证 Token">
+              <TextInput
+                currVal={bridgeToken}
+                placeholder="从终端打印的 URL 自动填入"
+                onValChange={setBridgeToken}
+              />
+            </FieldBox>
+          </div>
+          <div className="row-gap top-gap">
+            <ActionBtn
+              className="btn btn-accent"
+              label="连接本地桥接"
+              title="连接本地 adapter_bridge 守护进程"
+              onClick={(): void => connectBridge(bridgeAddr, bridgeToken)}
+            />
+            <ActionBtn
+              className="btn btn-secondary"
+              label="连接 WebMIDI"
+              title="开启浏览器 WebMIDI (SysEx)"
+              onClick={(): void => void handleConnectWebMidi()}
+            />
+            <ActionBtn
+              className="btn btn-secondary"
+              label="连接 BLE-MIDI"
+              title="连接蓝牙低功耗 MIDI"
+              onClick={(): void => void handleConnectBleMidi()}
+            />
+          </div>
 
-      {bridgePorts !== null && (
-        <div className="sub-bar">
-          <span className="muted">Bridge MIDI ({bridgePorts.active_desc}):</span>
-          <SelectInput
-            currVal={brHwIn}
-            opts={[
-              { val: "", label: "HW In (none)" },
-              ...bridgePorts.inputs.map((name) => ({ val: name, label: `HW In: ${name}` })),
-            ]}
-            onValChange={setBrHwIn}
-          />
-          <SelectInput
-            currVal={brHwOut}
-            opts={[
-              { val: "", label: "HW Out (none)" },
-              ...bridgePorts.outputs.map((name) => ({ val: name, label: `HW Out: ${name}` })),
-            ]}
-            onValChange={setBrHwOut}
-          />
-          <SelectInput
-            currVal={brHostIn}
-            opts={[
-              { val: "", label: "Loop Host In (opt)" },
-              ...bridgePorts.inputs.map((name) => ({ val: name, label: `Host In: ${name}` })),
-            ]}
-            onValChange={setBrHostIn}
-          />
-          <SelectInput
-            currVal={brHostOut}
-            opts={[
-              { val: "", label: "Loop Host Out (opt)" },
-              ...bridgePorts.outputs.map((name) => ({ val: name, label: `Host Out: ${name}` })),
-            ]}
-            onValChange={setBrHostOut}
-          />
-          <ActionBtn
-            className="btn btn-primary"
-            label="Bind Bridge Ports"
-            title="Connect selected hardware / loopMIDI ports on adapter_bridge"
-            onClick={(): void =>
-              readRef(bridgeRef).connectPorts({
-                hw_in: brHwIn === "" ? null : brHwIn,
-                hw_out: brHwOut === "" ? null : brHwOut,
-                host_in: brHostIn === "" ? null : brHostIn,
-                host_out: brHostOut === "" ? null : brHostOut,
-              })
-            }
-          />
-          <ActionBtn
-            className="btn btn-secondary"
-            label="Refresh"
-            title="Refresh system MIDI port list"
-            onClick={(): void => readRef(bridgeRef).listPorts()}
-          />
-        </div>
+          {webPorts !== null && (
+            <div className="form-grid top-gap">
+              <FieldBox label="WebMIDI 硬件输入 (Dev In)">
+                <SelectInput
+                  currVal={selDevIn}
+                  opts={[
+                    { val: "", label: "未选择" },
+                    ...webPorts.inputs.map((p) => ({ val: p.id, label: p.name })),
+                  ]}
+                  onValChange={(val): void => {
+                    setSelDevIn(val);
+                    applyWebMidiBind(val, selDevOut, selCtrlIn);
+                  }}
+                />
+              </FieldBox>
+              <FieldBox label="WebMIDI 硬件输出 (Dev Out)">
+                <SelectInput
+                  currVal={selDevOut}
+                  opts={[
+                    { val: "", label: "未选择" },
+                    ...webPorts.outputs.map((p) => ({ val: p.id, label: p.name })),
+                  ]}
+                  onValChange={(val): void => {
+                    setSelDevOut(val);
+                    applyWebMidiBind(selDevIn, val, selCtrlIn);
+                  }}
+                />
+              </FieldBox>
+              <FieldBox label="外接控制器输入 (可选)">
+                <SelectInput
+                  currVal={selCtrlIn}
+                  opts={[
+                    { val: "", label: "未选择" },
+                    ...webPorts.inputs.map((p) => ({ val: p.id, label: p.name })),
+                  ]}
+                  onValChange={(val): void => {
+                    setSelCtrlIn(val);
+                    applyWebMidiBind(selDevIn, selDevOut, val);
+                  }}
+                />
+              </FieldBox>
+              {arrLen(specIdOpts) > 0 && (
+                <>
+                  <FieldBox label="绑定设备规格">
+                    <SelectInput
+                      currVal={boundDevId}
+                      opts={specIdOpts}
+                      onValChange={setBoundDevId}
+                    />
+                  </FieldBox>
+                  <FieldBox label="绑定控制器规格">
+                    <SelectInput
+                      currVal={boundCtrlId}
+                      opts={specIdOpts}
+                      onValChange={setBoundCtrlId}
+                    />
+                  </FieldBox>
+                </>
+              )}
+            </div>
+          )}
+
+          {bridgePorts !== null && (
+            <div className="top-gap">
+              <p className="muted">
+                桥接 MIDI 端口状态: {bridgePorts.active_desc} (提示: 用 USB 旁路偷听官方软件时请保持
+                unconnected)
+              </p>
+              <div className="form-grid top-gap">
+                <FieldBox label="硬件 MIDI 输入 (HW In)">
+                  <SelectInput
+                    currVal={brHwIn}
+                    opts={[
+                      { val: "", label: "未选择" },
+                      ...bridgePorts.inputs.map((name) => ({ val: name, label: name })),
+                    ]}
+                    onValChange={setBrHwIn}
+                  />
+                </FieldBox>
+                <FieldBox label="硬件 MIDI 输出 (HW Out)">
+                  <SelectInput
+                    currVal={brHwOut}
+                    opts={[
+                      { val: "", label: "未选择" },
+                      ...bridgePorts.outputs.map((name) => ({ val: name, label: name })),
+                    ]}
+                    onValChange={setBrHwOut}
+                  />
+                </FieldBox>
+                <FieldBox label="loopMIDI 上位机输入 (可选)">
+                  <SelectInput
+                    currVal={brHostIn}
+                    opts={[
+                      { val: "", label: "未选择" },
+                      ...bridgePorts.inputs.map((name) => ({ val: name, label: name })),
+                    ]}
+                    onValChange={setBrHostIn}
+                  />
+                </FieldBox>
+                <FieldBox label="loopMIDI 上位机输出 (可选)">
+                  <SelectInput
+                    currVal={brHostOut}
+                    opts={[
+                      { val: "", label: "未选择" },
+                      ...bridgePorts.outputs.map((name) => ({ val: name, label: name })),
+                    ]}
+                    onValChange={setBrHostOut}
+                  />
+                </FieldBox>
+              </div>
+              <div className="row-gap top-gap">
+                <ActionBtn
+                  className="btn btn-primary"
+                  label="绑定桥接 MIDI 端口"
+                  title="仅在回放/日常控制或 loopMIDI 转发时绑定"
+                  onClick={(): void =>
+                    readRef(bridgeRef).connectPorts({
+                      hw_in: brHwIn === "" ? null : brHwIn,
+                      hw_out: brHwOut === "" ? null : brHwOut,
+                      host_in: brHostIn === "" ? null : brHostIn,
+                      host_out: brHostOut === "" ? null : brHostOut,
+                    })
+                  }
+                />
+                <ActionBtn
+                  className="btn btn-danger"
+                  label="断开桥接 MIDI 占用"
+                  title="释放独占端口供官方上位机使用"
+                  onClick={(): void => readRef(bridgeRef).disconnectPorts()}
+                />
+                <ActionBtn
+                  className="btn btn-secondary"
+                  label="刷新端口列表"
+                  title="重新枚举系统 MIDI 端口"
+                  onClick={(): void => readRef(bridgeRef).listPorts()}
+                />
+              </div>
+            </div>
+          )}
+        </section>
       )}
 
       <main className="main-area">
         {wasm === null ? (
-          <div className="card">Loading adapter_wasm.wasm...</div>
-        ) : activeView === "console" ? (
-          <ConsoleAndRouter
+          <div className="card">正在加载本地 Rust/WASM 核心引擎 (adapter_wasm.wasm)...</div>
+        ) : activeTab === "capture" ? (
+          <CapturePanel
             wasm={wasm}
-            specs={specs}
-            snaps={snaps}
-            routes={routes}
-            savedSpecs={savedSpecs}
-            pendingCnt={pendingCnt}
-            tomlDraft={tomlDraft}
-            onTomlDraftChange={setTomlDraft}
-            onLoadToml={handleLoadToml}
-            onSaveSpec={(devId, toml): void => setSavedSpecs(saveSpecToStorage(devId, toml))}
-            onDeleteSavedSpec={(devId): void => setSavedSpecs(deleteSpecFromStorage(devId))}
-            onRequestSnapshot={handleRequestSnapshot}
-            onParamChange={handleParamChange}
-            onAddRoute={handleAddRoute}
-            onRemoveRoute={handleRemoveRoute}
-          />
-        ) : activeView === "tx" ? (
-          <TransactionWorkbench
-            wasm={wasm}
+            bridgeConnected={connStatus === "connected"}
+            bridgePorts={bridgePorts}
+            usbpcapState={usbpcapState}
             captureLog={captureLog}
-            txSnap={txSnap}
-            txStatusNote={txStatusNote}
-            onStartTx={handleStartTx}
-            onStepTx={handleStepTx}
-            onAbortTx={handleAbortTx}
-            onSaveSpec={(devId, toml): void => setSavedSpecs(saveSpecToStorage(devId, toml))}
-          />
-        ) : activeView === "guide" ? (
-          <GuidePanel
-            onGoLearn={(): void => setActiveView("learn")}
-            onGoConsole={(): void => setActiveView("console")}
-          />
-        ) : (
-          <LearningWorkbench
-            wasm={wasm}
-            captureLog={captureLog}
+            filteredLog={filteredCaptureLog}
             capturePhase={capturePhase}
+            filterCfg={filterCfg}
+            onFilterChange={setFilterCfg}
             onStartQuiet={handleStartQuiet}
             onToggleAction={(): void =>
               setCapturePhase((prev) => (prev === "action" ? "idle" : "action"))
@@ -624,13 +775,92 @@ export function App(): ReactElement {
               writeRef(seqRef, arrLen(entries));
               setCapturePhase("idle");
             }}
-            onReplayWire={sendWireFrame}
-            onSaveSpec={(devId, toml): void => setSavedSpecs(saveSpecToStorage(devId, toml))}
-            onLoadSpecToConsole={(toml): void => {
-              setTomlDraft(toml);
-              handleLoadToml(toml);
-              setActiveView("console");
+            onConnectWebMidi={(): void => void handleConnectWebMidi()}
+            onConnectBleMidi={(): void => void handleConnectBleMidi()}
+            onDisconnectBridgePorts={(): void => readRef(bridgeRef).disconnectPorts()}
+            onRefreshUsbpcap={(): void => readRef(bridgeRef).listUsbpcap()}
+            onStartUsbpcap={(args): void => {
+              setCapturePhase("action");
+              readRef(bridgeRef).startUsbpcap(args);
             }}
+            onStopUsbpcap={(): void => {
+              readRef(bridgeRef).stopUsbpcap();
+              setCapturePhase("idle");
+            }}
+            onReplayWire={sendWireFrame}
+            onGoLearnTx={(): void => {
+              setLearnMode("tx");
+              setActiveTab("learn");
+            }}
+            onGoLearnParam={(): void => {
+              setLearnMode("param");
+              setActiveTab("learn");
+            }}
+          />
+        ) : activeTab === "learn" ? (
+          <div className="panel-grid">
+            <div className="card mode-switch-card">
+              <div className="row-gap">
+                <ActionBtn
+                  className={learnMode === "tx" ? "btn btn-primary" : "btn btn-secondary"}
+                  label="模式 A: 固件升级 / 多步通信事务学习 (标注 + 注册式学习器)"
+                  title="适用于握手问答, 擦除, 分块刷写流程"
+                  onClick={(): void => setLearnMode("tx")}
+                />
+                <ActionBtn
+                  className={learnMode === "param" ? "btn btn-primary" : "btn btn-secondary"}
+                  label="模式 B: 旋钮 / 开关 / 快照参数学习"
+                  title="适用于生成滑块和开关控制台"
+                  onClick={(): void => setLearnMode("param")}
+                />
+              </div>
+            </div>
+            {learnMode === "tx" ? (
+              <TransactionWorkbench
+                wasm={wasm}
+                captureLog={filteredCaptureLog}
+                specs={specs}
+                onSaveAndOpenConsole={handleSaveAndOpenConsole}
+              />
+            ) : (
+              <LearningWorkbench
+                wasm={wasm}
+                captureLog={filteredCaptureLog}
+                onReplayWire={sendWireFrame}
+                onSaveAndOpenConsole={handleSaveAndOpenConsole}
+              />
+            )}
+          </div>
+        ) : activeTab === "guide" ? (
+          <GuidePanel
+            onGoCapture={(): void => setActiveTab("capture")}
+            onGoLearn={(): void => setActiveTab("learn")}
+            onGoConsole={(): void => setActiveTab("console")}
+          />
+        ) : (
+          <ConsoleAndRouter
+            wasm={wasm}
+            specs={specs}
+            snaps={snaps}
+            routes={routes}
+            savedSpecs={savedSpecs}
+            pendingCnt={pendingCnt}
+            tomlDraft={tomlDraft}
+            captureLog={filteredCaptureLog}
+            txSnap={txSnap}
+            txStatusNote={txStatusNote}
+            onTomlDraftChange={setTomlDraft}
+            onLoadToml={handleLoadToml}
+            onSaveSpec={(devId, toml): void => setSavedSpecs(saveSpecToStorage(devId, toml))}
+            onDeleteSavedSpec={(devId): void => setSavedSpecs(deleteSpecFromStorage(devId))}
+            onRequestSnapshot={handleRequestSnapshot}
+            onParamChange={handleParamChange}
+            onAddRoute={handleAddRoute}
+            onRemoveRoute={handleRemoveRoute}
+            onStartTx={handleStartTx}
+            onStepTx={handleStepTx}
+            onAbortTx={handleAbortTx}
+            onGoCapture={(): void => setActiveTab("capture")}
           />
         )}
       </main>

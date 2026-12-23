@@ -13,11 +13,18 @@ pub use mitm::{
     LoopbackMitmBackend, MidiPortBackend, MidiPortList, MidirBackend, PortConnectCfg, TapEvt,
 };
 pub use pcap_pipe::{
-    UsbpcapIf, build_usbpcap_args, find_usbpcap_cmd, find_usbpcap_in_dirs, list_usbpcap_interfaces,
-    normalize_usbpcap_target, parse_usbpcap_interfaces, pump_pcap_stream, spawn_usbpcap_stream,
-    start_usbpcap_capture,
+    UsbpcapDev, UsbpcapIf, build_usbpcap_args, build_usbpcap_args_filtered, find_usbpcap_cmd,
+    find_usbpcap_in_dirs, list_usbpcap_devs, list_usbpcap_interfaces, normalize_usbpcap_target,
+    parse_usbpcap_extcap_devs, parse_usbpcap_interfaces, pump_pcap_stream,
+    pump_pcap_stream_filtered, spawn_usbpcap_stream, spawn_usbpcap_stream_filtered,
+    start_usbpcap_capture, start_usbpcap_capture_filtered,
 };
-pub use protocol::{ClientCmd, ServerEvt, WireDir, decode_bin_ws_frame, encode_bin_ws_frame};
-pub use recorder::{DEFAULT_RECORD_MAX_BYTES, RecordStats, record_tap_jsonl};
+pub use protocol::{
+    ClientCmd, ServerEvt, UsbpcapStateEvt, WireDir, decode_bin_ws_frame, encode_bin_ws_frame,
+};
+pub use recorder::{
+    DEFAULT_RECORD_MAX_BYTES, RecordFilter, RecordStats, record_tap_jsonl,
+    record_tap_jsonl_filtered,
+};
 pub use wasm_host::WasmiPluginHost;
 pub use ws_server::{BridgeCfg, BridgeHandle, start_bridge_server};

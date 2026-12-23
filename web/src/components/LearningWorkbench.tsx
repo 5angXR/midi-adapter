@@ -1,5 +1,5 @@
 import type { ReactElement } from "react";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import type { WasmClient } from "../engine/wasmClient";
 import type {
@@ -12,17 +12,8 @@ import type {
   QuietFrameDto,
   ScaleSpec,
 } from "../types/protocol";
-import {
-  arrLen,
-  bytesToHex,
-  downloadTextFile,
-  errToText,
-  isNumNaN,
-  readFileAsBytes,
-  readFileAsText,
-  toJsonStr,
-} from "../utils/platform";
-import { ActionBtn, FilePickBtn, SelectInput, TextInput } from "./FormPrimitives";
+import { arrLen, bytesToHex, downloadTextFile, isNumNaN } from "../utils/platform";
+import { ActionBtn, FieldBox, SelectInput, TextInput } from "./FormPrimitives";
 
 function buildDemoCapture(): {
   quiet: readonly QuietFrameDto[];
@@ -118,32 +109,15 @@ function resolveClusterBounds(cluster: ClusterAnalysisDto): { payStart: number; 
   return { payStart: safePrefix, ckEnd: 1 };
 }
 
-function formatCaptureText(entries: readonly CapturedLogEntry[]): string {
-  return entries
-    .map(
-      (entry) =>
-        `#${entry.seq} [${entry.phase}] [${entry.dir}] ts=${entry.ts_ms} (${arrLen(entry.bytes)}B): ${bytesToHex(new Uint8Array(entry.bytes))}`,
-    )
-    .join("\n");
-}
-
 export function LearningWorkbench(props: {
   wasm: WasmClient;
   captureLog: readonly CapturedLogEntry[];
-  capturePhase: "idle" | "quiet" | "action";
-  onStartQuiet: () => void;
-  onToggleAction: () => void;
-  onClearCapture: () => void;
-  onImportLog: (entries: readonly CapturedLogEntry[]) => void;
   onReplayWire: (bytes: Uint8Array) => void;
-  onSaveSpec: (devId: string, toml: string) => void;
-  onLoadSpecToConsole: (toml: string) => void;
+  onSaveAndOpenConsole: (devId: string, toml: string) => void;
 }): ReactElement {
   const [clusters, setClusters] = useState<readonly ClusterAnalysisDto[]>([]);
   const [bgCnt, setBgCnt] = useState<number>(0);
   const [selIdx, setSelIdx] = useState<number>(0);
-  const [logFilter, setLogFilter] = useState<string>("all");
-  const [logPage, setLogPage] = useState<number>(0);
   const [inferred, setInferred] = useState<InferredParamDto | null>(null);
   const [snapLens, setSnapLens] = useState<BitLens | null>(null);
   const [snapBaseFrame, setSnapBaseFrame] = useState<readonly number[] | null>(null);
@@ -154,36 +128,25 @@ export function LearningWorkbench(props: {
   const [replayHex, setReplayHex] = useState<string>("");
   const [replayBytes, setReplayBytes] = useState<readonly number[]>([]);
   const [devId, setDevId] = useState<string>("my-device-v1");
-  const [devName, setDevName] = useState<string>("My MIDI Device");
+  const [devName, setDevName] = useState<string>("我的 MIDI 设备");
   const [paramId, setParamId] = useState<string>("amp.drive");
-  const [paramLabel, setParamLabel] = useState<string>("Amp Drive");
-  const [paramGroup, setParamGroup] = useState<string>("Amp");
+  const [paramLabel, setParamLabel] = useState<string>("增益 Drive");
+  const [paramGroup, setParamGroup] = useState<string>("主控");
   const [scaleKind, setScaleKind] = useState<string>("Linear");
   const [physMin, setPhysMin] = useState<string>("0");
   const [physMax, setPhysMax] = useState<string>("10");
   const [unit, setUnit] = useState<string>("");
   const [inferMode, setInferMode] = useState<string>("sweep");
   const [statusMsg, setStatusMsg] = useState<string>(
-    "Click Record Knob / Switch (or Record Quiet 3s first), or import a .pcap/.pcapng capture.",
+    "请先点击 [聚类分析与校验求解], 自动把当前过滤后的抓包按前缀和长度分组.",
   );
 
-  useEffect((): (() => void) | undefined => {
-    if (props.capturePhase !== "quiet") {
-      return undefined;
-    }
-    const timer = window.setTimeout((): void => {
-      setStatusMsg("Quiet baseline captured (3s). Next: click 2. Record Knob / Switch.");
-    }, 3000);
-    return (): void => window.clearTimeout(timer);
-  }, [props.capturePhase]);
-
-  const quietEntries = props.captureLog.filter((item) => item.phase === "quiet");
-  const actionEntries = props.captureLog.filter((item) => item.phase === "action");
-  const quietFrames: readonly QuietFrameDto[] = quietEntries.map((item) => ({
-    ts_ms: item.ts_ms,
-    bytes: item.bytes,
-  }));
-  const actionFrames: readonly (readonly number[])[] = actionEntries.map((item) => item.bytes);
+  const quietFrames: readonly QuietFrameDto[] = props.captureLog
+    .filter((item) => item.phase === "quiet")
+    .map((item) => ({ ts_ms: item.ts_ms, bytes: item.bytes }));
+  const actionFrames: readonly (readonly number[])[] = props.captureLog
+    .filter((item) => item.phase === "action")
+    .map((item) => item.bytes);
 
   const runAnalysis = (
     quiet: readonly QuietFrameDto[],
@@ -197,117 +160,46 @@ export function LearningWorkbench(props: {
       setSelIdx(0);
       setInferred(null);
       setSnapLens(null);
-      const prefixNote = note === "" ? "" : `${note} `;
+      const prefix = note === "" ? "" : `${note} `;
       setStatusMsg(
-        `${prefixNote}Filtered ${resp.bg_pattern_cnt} background heartbeat(s); found ${arrLen(resp.clusters)} frame cluster(s).`,
+        `${prefix}已过滤 ${resp.bg_pattern_cnt} 类静默心跳, 聚类得到 ${arrLen(resp.clusters)} 组 SysEx 帧簇.`,
       );
     } else if (resp.status === "err") {
-      setStatusMsg(`Analysis error: ${resp.detail}`);
+      setStatusMsg(`分析出错: ${resp.detail}`);
     }
   };
 
   const handleAnalyzeClick = (): void => {
-    if (arrLen(actionFrames) === 0 && arrLen(quietFrames) > 0) {
-      runAnalysis(
-        [],
-        quietEntries.map((item) => item.bytes),
-        "Action bucket empty; analyzed Quiet frames directly.",
-      );
+    if (arrLen(actionFrames) === 0 && arrLen(quietFrames) === 0) {
+      setStatusMsg("当前没有抓包数据. 请先回到 [1. 抓包与过滤] 录制或导入数据.");
       return;
     }
     if (arrLen(actionFrames) === 0) {
-      setStatusMsg("No captured frames yet. Click 2. Record Knob / Switch first.");
+      runAnalysis(
+        [],
+        quietFrames.map((item) => item.bytes),
+        "动作桶为空, 已直接分析静默帧.",
+      );
       return;
     }
     runAnalysis(quietFrames, actionFrames, "");
-  };
-
-  const handlePcapUpload = async (file: File): Promise<void> => {
-    try {
-      const bytes = await readFileAsBytes(file);
-      const parsed = props.wasm.parsePcap(bytes);
-      if (parsed.status === "pcap_parsed") {
-        const imported: CapturedLogEntry[] = parsed.evts.map((evt, idx) => ({
-          seq: idx + 1,
-          ts_ms: Math.floor(evt.ts_us / 1000),
-          dir: evt.dir === "host_to_dev" ? "Host -> Dev" : "Dev -> Host",
-          phase: "action",
-          bytes: evt.bytes,
-        }));
-        props.onImportLog(imported);
-        const frames = parsed.evts.map((evt) => evt.bytes);
-        runAnalysis(
-          quietFrames,
-          frames,
-          `Parsed ${arrLen(frames)} MIDI frame(s) from ${parsed.format}.`,
-        );
-      } else if (parsed.status === "err") {
-        setStatusMsg(`Capture parse error: ${parsed.detail}`);
-      }
-    } catch (err) {
-      setStatusMsg(`Import failed: ${errToText(err)}`);
-    }
-  };
-
-  const handleJsonlUpload = async (file: File): Promise<void> => {
-    try {
-      const text = await readFileAsText(file);
-      const lines = text
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line !== "");
-      const parsed: CapturedLogEntry[] = [];
-      let seq = 1;
-      for (const line of lines) {
-        const row = JSON.parse(line) as {
-          seq?: number;
-          ts_us?: number;
-          ts_ms?: number;
-          dir?: string;
-          bytes?: readonly number[];
-        };
-        if (Array.isArray(row.bytes)) {
-          parsed.push({
-            seq: typeof row.seq === "number" ? row.seq : seq,
-            ts_ms:
-              typeof row.ts_ms === "number"
-                ? row.ts_ms
-                : typeof row.ts_us === "number"
-                  ? Math.floor(row.ts_us / 1000)
-                  : 0,
-            dir:
-              row.dir === "host_to_dev" || row.dir === "Host -> Dev"
-                ? "Host -> Dev"
-                : "Dev -> Host",
-            phase: "action",
-            bytes: row.bytes,
-          });
-          seq += 1;
-        }
-      }
-      props.onImportLog(parsed);
-      setLogPage(0);
-      setStatusMsg(`Loaded ${arrLen(parsed)} frame(s) from ${file.name}.`);
-    } catch (err) {
-      setStatusMsg(`JSONL import failed: ${errToText(err)}`);
-    }
   };
 
   const selCluster = clusters[selIdx];
 
   const handleInfer = (): void => {
     if (selCluster === undefined) {
-      setStatusMsg("Select a frame cluster first.");
+      setStatusMsg("请先选择 1 个帧簇.");
       return;
     }
     const { payStart, ckEnd } = resolveClusterBounds(selCluster);
     if (selCluster.frame_len <= payStart + ckEnd) {
-      setStatusMsg("Selected cluster has no variable payload bytes to solve.");
+      setStatusMsg("该帧簇没有可变数据载荷可供求解.");
       return;
     }
     if (inferMode === "snapshot") {
       if (snapBaseFrame === null || snapTweakFrame === null) {
-        setStatusMsg("Capture Base Dump and Tweaked Dump first.");
+        setStatusMsg("请先分别设置基准快照与修改后快照.");
         return;
       }
       const p0 = snapBaseFrame.slice(payStart, arrLen(snapBaseFrame) - ckEnd);
@@ -323,10 +215,10 @@ export function LearningWorkbench(props: {
           score: 100,
         });
         setStatusMsg(
-          `Snapshot XOR diff located ${resp.snapshot_lens.bit_width}-bit lens at bit ${resp.snapshot_lens.bit_offset}.`,
+          `快照异或差分定位成功: bit ${resp.snapshot_lens.bit_offset}, 位宽 ${resp.snapshot_lens.bit_width}.`,
         );
       } else if (resp.status === "err") {
-        setStatusMsg(`Snapshot diff error: ${resp.detail}`);
+        setStatusMsg(`快照差分出错: ${resp.detail}`);
       }
       return;
     }
@@ -345,16 +237,15 @@ export function LearningWorkbench(props: {
       if (top !== undefined) {
         setInferred(top);
         setSnapLens(null);
-        const ckMode =
-          selCluster.integrity === null ? "checksum-free" : selCluster.integrity.alg.kind;
+        const ckNote = selCluster.integrity === null ? "无校验和" : selCluster.integrity.alg.kind;
         setStatusMsg(
-          `Learned ${top.lens.bit_width}-bit ${top.lens.endian} lens at bit ${top.lens.bit_offset} (${top.min_val}..${top.max_val}, ${ckMode}).`,
+          `求解成功: bit ${top.lens.bit_offset}, 位宽 ${top.lens.bit_width} (${top.lens.endian}, 范围 ${top.min_val}..${top.max_val}, ${ckNote}).`,
         );
       } else {
-        setStatusMsg("No parameter bit lens matched the recorded motion.");
+        setStatusMsg("未找到匹配当前变化规律的参数位域 (旋钮建议匀速 0%->100% 录 6 帧以上).");
       }
     } else if (resp.status === "err") {
-      setStatusMsg(`Learning error: ${resp.detail}`);
+      setStatusMsg(`位域求解出错: ${resp.detail}`);
     }
   };
 
@@ -394,30 +285,17 @@ export function LearningWorkbench(props: {
       setMergedCnt((prev) => prev + 1);
       setReplayHex(resp.replay_hex);
       setReplayBytes(resp.replay_bytes);
-      setStatusMsg(`Merged "${paramId}" into device spec (${mergedCnt + 1} learned step(s)).`);
+      setStatusMsg(`已将参数 "${paramLabel}" 合并进草稿 (累计 ${mergedCnt + 1} 次).`);
     } else if (resp.status === "err") {
-      setStatusMsg(`Merge error: ${resp.detail}`);
+      setStatusMsg(`合并失败: ${resp.detail}`);
     }
   };
-
-  const visibleLog = props.captureLog.filter((item) => {
-    if (logFilter === "action") {
-      return item.phase === "action";
-    }
-    if (logFilter === "quiet") {
-      return item.phase === "quiet";
-    }
-    return true;
-  });
-  const pageSize = 100;
-  const totalPages = Math.max(1, Math.ceil(arrLen(visibleLog) / pageSize));
-  const safePage = Math.min(logPage, totalPages - 1);
-  const pageSlice = visibleLog.slice(safePage * pageSize, (safePage + 1) * pageSize);
 
   const selClusterRows =
     selCluster === undefined
       ? []
       : selCluster.frames.map((frame, offset) => ({
+          rowKey: `cl-${selIdx}-${offset + 1}-${arrLen(frame)}`,
           idx: offset + 1,
           byteLen: arrLen(frame),
           hex: bytesToHex(new Uint8Array(frame)),
@@ -428,156 +306,37 @@ export function LearningWorkbench(props: {
     <section className="panel-grid">
       <div className="card">
         <div className="card-head">
-          <h2>Protocol Learning Workbench</h2>
+          <h2>第 1 步: 帧簇聚类与校验和自动求解</h2>
           <div className="row-gap">
             <ActionBtn
-              className={props.capturePhase === "quiet" ? "btn btn-accent" : "btn btn-secondary"}
-              label={
-                props.capturePhase === "quiet"
-                  ? `Recording Quiet... (${arrLen(quietEntries)})`
-                  : `1. Record Quiet 3s (${arrLen(quietEntries)})`
-              }
-              title="Record idle traffic for 3 seconds to filter heartbeats"
-              onClick={props.onStartQuiet}
-            />
-            <ActionBtn
-              className={props.capturePhase === "action" ? "btn btn-accent" : "btn btn-primary"}
-              label={
-                props.capturePhase === "action"
-                  ? `Stop Action Capture (${arrLen(actionEntries)})`
-                  : `2. Record Knob / Switch (${arrLen(actionEntries)})`
-              }
-              title="Start or stop capturing active MIDI frames (idle locks log from overwriting)"
-              onClick={props.onToggleAction}
-            />
-            <ActionBtn
               className="btn btn-primary"
-              label="3. Analyze Captured"
-              title="Cluster frames and solve checksum algebra"
+              label={`聚类分析与校验求解 (${arrLen(props.captureLog)} 帧)`}
+              title="对当前过滤后的抓包进行聚类与校验求解"
               onClick={handleAnalyzeClick}
             />
             <ActionBtn
               className="btn btn-secondary"
-              label="Clear"
-              title="Clear recorded frames"
-              onClick={props.onClearCapture}
-            />
-            <FilePickBtn
-              accept=".pcap,.pcapng"
-              label="Import .pcap/.pcapng"
-              onFile={(file): void => {
-                void handlePcapUpload(file);
-              }}
-            />
-            <FilePickBtn
-              accept=".jsonl,.json"
-              label="Import .jsonl"
-              onFile={(file): void => {
-                void handleJsonlUpload(file);
-              }}
-            />
-            <ActionBtn
-              className="btn btn-secondary"
-              label="Load Demo Sweep"
-              title="Load built-in demo sweep capture"
+              label="加载演示扫频样本"
+              title="快速体验旋钮学习流程"
               onClick={(): void => {
                 const demo = buildDemoCapture();
-                runAnalysis(demo.quiet, demo.active, "Loaded demo sweep.");
+                runAnalysis(demo.quiet, demo.active, "已加载演示扫频样本.");
               }}
             />
           </div>
         </div>
         <p className="muted">
-          Status: {statusMsg} | Capture: <strong>{props.capturePhase}</strong> | Recorded:{" "}
-          {arrLen(props.captureLog)} frame(s) | Quiet patterns filtered: {bgCnt}
+          {statusMsg} | 已过滤心跳模板: {bgCnt}
         </p>
 
-        {arrLen(props.captureLog) > 0 && (
-          <div className="top-gap">
-            <div className="row-gap">
-              <SelectInput
-                currVal={logFilter}
-                opts={[
-                  { val: "all", label: `All Recorded (${arrLen(props.captureLog)})` },
-                  { val: "action", label: `Action Only (${arrLen(actionEntries)})` },
-                  { val: "quiet", label: `Quiet Only (${arrLen(quietEntries)})` },
-                ]}
-                onValChange={setLogFilter}
-              />
-              <ActionBtn
-                className="btn btn-secondary"
-                label="Export Log (.txt)"
-                title="Download full captured frame log with directions and hex"
-                onClick={(): void =>
-                  downloadTextFile("midi-capture-log.txt", formatCaptureText(visibleLog))
-                }
-              />
-              <ActionBtn
-                className="btn btn-secondary"
-                label="Export JSON"
-                title="Download structured JSON capture log"
-                onClick={(): void =>
-                  downloadTextFile("midi-capture-log.json", toJsonStr(visibleLog))
-                }
-              />
-              {totalPages > 1 && (
-                <>
-                  <ActionBtn
-                    className="btn btn-secondary btn-xs"
-                    label="Prev Page"
-                    title="Previous 100 frames"
-                    onClick={(): void => setLogPage(Math.max(0, safePage - 1))}
-                  />
-                  <span className="muted">
-                    Page {safePage + 1}/{totalPages}
-                  </span>
-                  <ActionBtn
-                    className="btn btn-secondary btn-xs"
-                    label="Next Page"
-                    title="Next 100 frames"
-                    onClick={(): void => setLogPage(Math.min(totalPages - 1, safePage + 1))}
-                  />
-                  <ActionBtn
-                    className="btn btn-secondary btn-xs"
-                    label="Latest"
-                    title="Jump to latest page"
-                    onClick={(): void => setLogPage(totalPages - 1)}
-                  />
-                </>
-              )}
-            </div>
-            <div className="hex-log top-gap">
-              {pageSlice.map((entry) => (
-                <div key={`cap-${entry.seq}`} className="hex-row">
-                  <span className="hex-line">
-                    <span className={entry.phase === "action" ? "tag-action" : "tag-quiet"}>
-                      {entry.phase}
-                    </span>{" "}
-                    <span className={entry.dir === "Host -> Dev" ? "tag-h2d" : "tag-d2h"}>
-                      {entry.dir}
-                    </span>{" "}
-                    #{entry.seq} ({arrLen(entry.bytes)}B): {bytesToHex(new Uint8Array(entry.bytes))}
-                  </span>
-                  <ActionBtn
-                    className="btn btn-secondary btn-xs"
-                    label="Replay"
-                    title="Send this exact frame to the connected device"
-                    onClick={(): void => props.onReplayWire(new Uint8Array(entry.bytes))}
-                  />
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
         {arrLen(clusters) > 0 && (
-          <div className="cluster-list">
+          <div className="cluster-list top-gap">
             {clusters.map((cluster, idx) => (
               <ActionBtn
                 key={`${cluster.frame_len}-${bytesToHex(new Uint8Array(cluster.static_prefix))}`}
                 className={idx === selIdx ? "cluster-chip active" : "cluster-chip"}
-                label={`Cluster #${idx + 1}: ${cluster.frame_len}B x ${cluster.frame_cnt} | ${cluster.integrity === null ? "no-checksum / unsolved" : cluster.integrity.alg.kind}`}
-                title="Select frame cluster"
+                label={`帧簇 #${idx + 1}: ${cluster.frame_len}B x ${cluster.frame_cnt} 帧 | ${cluster.integrity === null ? "无校验/未解出" : cluster.integrity.alg.kind}`}
+                title="点击选中此帧簇"
                 onClick={(): void => setSelIdx(idx)}
               />
             ))}
@@ -586,14 +345,14 @@ export function LearningWorkbench(props: {
 
         {selCluster !== undefined && (
           <div className="heatmap-block">
-            <h3>Column Entropy &amp; Avalanche Profile</h3>
+            <h3>第 2 步: 字节熵热力图与参数位域求解</h3>
             <div className="heatmap-row">
               {selCluster.profiles.map((prof) => (
                 <div
                   key={prof.col}
                   className="heat-cell"
                   style={{ backgroundColor: heatColor(prof) }}
-                  title={`Col ${prof.col} | H=${prof.entropy_bits.toFixed(2)} | role=${prof.role}`}
+                  title={`列 ${prof.col} | 熵=${prof.entropy_bits.toFixed(2)} | 角色=${prof.role}`}
                 >
                   <span className="cell-idx">{prof.col}</span>
                   <span className="cell-h">{prof.entropy_bits.toFixed(1)}</span>
@@ -603,44 +362,52 @@ export function LearningWorkbench(props: {
 
             <div className="hex-log top-gap">
               {selClusterRows.map((row) => (
-                <div key={`cl-${selIdx}-${row.idx}-${row.hex}`} className="hex-row">
+                <div key={row.rowKey} className="hex-row">
                   <span className="hex-line">
-                    Cluster Frame #{row.idx} ({row.byteLen}B): {row.hex}
+                    #{row.idx} ({row.byteLen}B): {row.hex}
                   </span>
                   <ActionBtn
                     className="btn btn-secondary btn-xs"
-                    label="Replay"
-                    title="Send this cluster frame to verify device response"
+                    label="重发"
+                    title="直接发送这一帧验证硬件反应"
                     onClick={(): void => props.onReplayWire(new Uint8Array(row.bytes))}
                   />
                 </div>
               ))}
             </div>
 
-            <div className="row-gap top-gap">
-              <SelectInput
-                currVal={inferMode}
-                opts={[
-                  { val: "sweep", label: "Monotonic Knob Sweep (1..16-bit)" },
-                  { val: "toggle", label: "Switch Toggle (On/Off)" },
-                  { val: "snapshot", label: "Snapshot Dump XOR Diff" },
-                ]}
-                onValChange={setInferMode}
-              />
+            <div className="form-grid top-gap">
+              <FieldBox label="学习模式">
+                <SelectInput
+                  currVal={inferMode}
+                  opts={[
+                    { val: "sweep", label: "旋钮 / 滑块单调扫描 (1..16-bit)" },
+                    { val: "toggle", label: "开关切换 (开 / 关)" },
+                    { val: "snapshot", label: "整包快照异或差分" },
+                  ]}
+                  onValChange={setInferMode}
+                />
+              </FieldBox>
               {inferMode === "snapshot" && (
-                <>
+                <FieldBox label="字节序">
                   <SelectInput
                     currVal={snapEndian}
                     opts={[
-                      { val: "Little", label: "Little Endian" },
-                      { val: "Big", label: "Big Endian" },
+                      { val: "Little", label: "小端 (Little Endian)" },
+                      { val: "Big", label: "大端 (Big Endian)" },
                     ]}
                     onValChange={(val): void => setSnapEndian(val === "Big" ? "Big" : "Little")}
                   />
+                </FieldBox>
+              )}
+            </div>
+            <div className="row-gap top-gap">
+              {inferMode === "snapshot" && (
+                <>
                   <ActionBtn
                     className="btn btn-secondary"
-                    label={snapBaseFrame === null ? "Use Latest as Base Dump" : "Base Dump Set"}
-                    title="Pin the most recent recorded frame as Base Dump"
+                    label={snapBaseFrame === null ? "将最新帧设为基准快照" : "基准快照已锁定"}
+                    title="锁定最新帧为基准快照"
                     onClick={(): void => {
                       const last = props.captureLog[arrLen(props.captureLog) - 1];
                       if (last !== undefined) {
@@ -650,10 +417,8 @@ export function LearningWorkbench(props: {
                   />
                   <ActionBtn
                     className="btn btn-secondary"
-                    label={
-                      snapTweakFrame === null ? "Use Latest as Tweaked Dump" : "Tweaked Dump Set"
-                    }
-                    title="Pin the most recent recorded frame as Tweaked Dump"
+                    label={snapTweakFrame === null ? "将最新帧设为修改后快照" : "修改后快照已锁定"}
+                    title="锁定最新帧为修改后快照"
                     onClick={(): void => {
                       const last = props.captureLog[arrLen(props.captureLog) - 1];
                       if (last !== undefined) {
@@ -665,8 +430,8 @@ export function LearningWorkbench(props: {
               )}
               <ActionBtn
                 className="btn btn-primary"
-                label="Solve Transform & BitLens"
-                title="Learn stream transform and parameter bit lens (works with or without checksum)"
+                label="求解参数位域 (支持无校验和)"
+                title="自动推断流编码与参数位偏移/位宽"
                 onClick={handleInfer}
               />
             </div>
@@ -676,31 +441,53 @@ export function LearningWorkbench(props: {
 
       {inferred !== null && (
         <div className="card">
-          <h3>Multi-Parameter Device Spec Builder</h3>
-          <div className="row-gap">
-            <TextInput currVal={devId} placeholder="dev id" onValChange={setDevId} />
-            <TextInput currVal={devName} placeholder="dev name" onValChange={setDevName} />
-            <TextInput currVal={paramId} placeholder="param id" onValChange={setParamId} />
-            <TextInput currVal={paramLabel} placeholder="label" onValChange={setParamLabel} />
-            <TextInput currVal={paramGroup} placeholder="group" onValChange={setParamGroup} />
-            <SelectInput
-              currVal={scaleKind}
-              opts={[
-                { val: "Linear", label: "Linear" },
-                { val: "Log", label: "Log" },
-                { val: "Toggle", label: "Toggle" },
-              ]}
-              onValChange={setScaleKind}
-            />
-            <TextInput currVal={physMin} placeholder="phys min" onValChange={setPhysMin} />
-            <TextInput currVal={physMax} placeholder="phys max" onValChange={setPhysMax} />
-            <TextInput currVal={unit} placeholder="unit (Hz, %, dB)" onValChange={setUnit} />
+          <h3>第 3 步: 累积参数到 .midispec.toml 并真机验证</h3>
+          <div className="form-grid top-gap">
+            <FieldBox label="设备 ID">
+              <TextInput currVal={devId} placeholder="my-device-v1" onValChange={setDevId} />
+            </FieldBox>
+            <FieldBox label="设备显示名">
+              <TextInput currVal={devName} placeholder="我的 MIDI 设备" onValChange={setDevName} />
+            </FieldBox>
+            <FieldBox label="参数 ID">
+              <TextInput currVal={paramId} placeholder="amp.drive" onValChange={setParamId} />
+            </FieldBox>
+            <FieldBox label="参数显示名">
+              <TextInput
+                currVal={paramLabel}
+                placeholder="增益 Drive"
+                onValChange={setParamLabel}
+              />
+            </FieldBox>
+            <FieldBox label="所属分组">
+              <TextInput currVal={paramGroup} placeholder="主控" onValChange={setParamGroup} />
+            </FieldBox>
+            <FieldBox label="数值映射类型">
+              <SelectInput
+                currVal={scaleKind}
+                opts={[
+                  { val: "Linear", label: "线性 (Linear)" },
+                  { val: "Log", label: "对数 (Log)" },
+                  { val: "Toggle", label: "开关 (Toggle)" },
+                ]}
+                onValChange={setScaleKind}
+              />
+            </FieldBox>
+            <FieldBox label="显示最小值">
+              <TextInput currVal={physMin} placeholder="0" onValChange={setPhysMin} />
+            </FieldBox>
+            <FieldBox label="显示最大值">
+              <TextInput currVal={physMax} placeholder="10" onValChange={setPhysMax} />
+            </FieldBox>
+            <FieldBox label="单位 (可选)">
+              <TextInput currVal={unit} placeholder="%, dB, Hz" onValChange={setUnit} />
+            </FieldBox>
+          </div>
+          <div className="row-gap top-gap">
             <ActionBtn
               className="btn btn-primary"
-              label={
-                draftToml === "" ? "Create Spec & Add Parameter" : "Merge Parameter into Draft Spec"
-              }
-              title="Add this learned parameter into the active .midispec.toml draft"
+              label={draftToml === "" ? "生成配置并加入此参数" : "合并此参数到当前草稿"}
+              title="多参数会不断累积合并进同一份设备配置"
               onClick={handleMergeParam}
             />
           </div>
@@ -711,33 +498,27 @@ export function LearningWorkbench(props: {
                 {arrLen(replayBytes) > 0 && (
                   <ActionBtn
                     className="btn btn-accent"
-                    label={`Send 50% Verification Replay (${replayHex})`}
-                    title="Send 50% midpoint frame to verify hardware response"
+                    label={`发送 50% 中点验证帧 (${replayHex})`}
+                    title="向硬件发送 50% 测试值确认反应"
                     onClick={(): void => props.onReplayWire(new Uint8Array(replayBytes))}
                   />
                 )}
                 <ActionBtn
                   className="btn btn-primary"
-                  label="Save to Local Library"
-                  title="Persist this .midispec.toml in browser storage"
-                  onClick={(): void => props.onSaveSpec(devId, draftToml)}
+                  label="保存并打开 [3. 控制与回放] ->"
+                  title="存入本地设备库并打开控制面板"
+                  onClick={(): void => props.onSaveAndOpenConsole(devId, draftToml)}
                 />
                 <ActionBtn
                   className="btn btn-secondary"
-                  label="Open in Console"
-                  title="Load this spec into the control panel"
-                  onClick={(): void => props.onLoadSpecToConsole(draftToml)}
-                />
-                <ActionBtn
-                  className="btn btn-secondary"
-                  label="Download .midispec.toml"
-                  title="Download spec file for backup or sharing"
+                  label="下载 .midispec.toml"
+                  title="导出配置文件备份"
                   onClick={(): void => downloadTextFile(`${devId}.midispec.toml`, draftToml)}
                 />
                 <ActionBtn
                   className="btn btn-secondary"
-                  label="Reset Draft"
-                  title="Start a new device spec draft"
+                  label="重置草稿"
+                  title="清空草稿重新开始"
                   onClick={(): void => {
                     setDraftToml("");
                     setMergedCnt(0);

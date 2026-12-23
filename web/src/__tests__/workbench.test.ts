@@ -59,12 +59,14 @@ describe("adapter_wasm real binary integration", () => {
     const pcap = new Uint8Array([
       0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 249, 0, 0, 0, 1,
       0, 0, 0, 250, 0, 0, 0, 35, 0, 0, 0, 35, 0, 0, 0, 27, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      0, 0, 0, 0, 0, 0, 1, 3, 8, 0, 0, 0, 0x04, 0xf0, 0x7e, 0x7f, 0x07, 0x06, 0x01, 0xf7,
+      0, 0, 2, 0, 7, 0, 1, 3, 8, 0, 0, 0, 0x04, 0xf0, 0x7e, 0x7f, 0x07, 0x06, 0x01, 0xf7,
     ]);
     const parsed = wasm.parsePcap(pcap);
     expect(parsed.status).toBe("pcap_parsed");
     if (parsed.status === "pcap_parsed") {
       expect(arrLen(parsed.evts)).toBe(1);
+      expect(parsed.evts[0]?.bus).toBe(2);
+      expect(parsed.evts[0]?.dev_addr).toBe(7);
       expect(parsed.evts[0]?.hex).toBe("F0 7E 7F 06 01 F7");
     }
 
@@ -148,10 +150,12 @@ describe("adapter_wasm real binary integration", () => {
     expect(arrLen(decoded)).toBe(1);
     expect(Array.from(decoded[0] ?? [])).toEqual(Array.from(sysex));
 
-    const wsFrame = new Uint8Array([1, 2, 0, 0, 0, 0, 0, 0, 0x01, 0xf4, 0xf0, 0xf7]);
+    const wsFrame = new Uint8Array([1, 2, 0, 3, 0, 9, 0, 0, 0, 0, 0, 0, 0x01, 0xf4, 0xf0, 0xf7]);
     const parsedWs = decodeBinWsFrame(wsFrame);
     expect(parsedWs.dir).toBe("DevToHost");
     expect(parsedWs.cable).toBe(2);
+    expect(parsedWs.bus).toBe(3);
+    expect(parsedWs.devAddr).toBe(9);
     expect(parsedWs.tsUs).toBe(500);
     expect(u8Len(parsedWs.bytes)).toBe(2);
   });

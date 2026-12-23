@@ -7,12 +7,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use adapter_bridge::{
     BridgeCfg, DEFAULT_RECORD_MAX_BYTES, MidiPortBackend, MidirBackend, PortConnectCfg,
-    list_usbpcap_interfaces, pump_pcap_stream, record_tap_jsonl, start_bridge_server,
-    start_static_web_server, start_usbpcap_capture,
+    RecordFilter, list_usbpcap_devs, pump_pcap_stream, record_tap_jsonl_filtered,
+    start_bridge_server, start_static_web_server, start_usbpcap_capture_filtered,
 };
 
 struct CliOpts {
     show_help: bool,
+    show_ver: bool,
     list_ports: bool,
     list_usbpcap: bool,
     bind_addr: StrBuf,
@@ -26,6 +27,7 @@ struct CliOpts {
     pcap_stdin: bool,
     pcap_file: Option<PathBuf>,
     usbpcap_dev: Option<StrBuf>,
+    usbpcap_addr: Option<u16>,
     record_path: Option<PathBuf>,
     record_max_mb: u64,
 }
@@ -33,6 +35,10 @@ struct CliOpts {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = parse_cli_opts()?;
+    if opts.show_ver {
+        println!("adapter_bridge {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if opts.show_help {
         print_help();
         return Ok(());
@@ -44,7 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if opts.list_usbpcap {
-        let (exe, ifs) = list_usbpcap_interfaces()?;
+        let (exe, ifs, devs) = list_usbpcap_devs()?;
         println!("USBPcapCMD: {}", exe.display());
         if ifs.is_empty() {
             println!("No USBPcap root-hub interfaces found.");
@@ -54,6 +60,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             for iface in ifs {
                 println!("  {}  ({})", iface.path, iface.desc);
+                for dev in devs.iter().filter(|d| d.hub == iface.path) {
+                    println!(
+                        "    --usbpcap {} --usbpcap-dev {}  ({})",
+                        iface.path, dev.dev_addr, dev.label
+                    );
+                }
             }
         }
         return Ok(());
@@ -86,6 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let handle = start_bridge_server(cfg, Arc::clone(&backend_dyn)).await?;
     let ws_addr = handle.local_addr();
 
+    println!("adapter_bridge v{}", env!("CARGO_PKG_VERSION"));
     if let Some(dir) = web_dir {
         let http_bind: SocketAddr = format!("127.0.0.1:{}", opts.web_port).parse()?;
         let http_addr =
@@ -109,9 +122,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             rec_path.display(),
             opts.record_max_mb
         );
-        Some(tokio::spawn(record_tap_jsonl(
+        Some(tokio::spawn(record_tap_jsonl_filtered(
             rec_path,
             max_bytes,
+            RecordFilter {
+                bus: None,
+                dev_addr: opts.usbpcap_addr,
+                ignore_realtime: true,
+            },
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
             Arc::clone(&backend_dyn),
             handle.subscribe_shutdown(),
         )))
@@ -136,14 +155,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some(hub_dev) = opts.usbpcap_dev {
-        let (exe, hubs) = start_usbpcap_capture(
+        let (exe, hubs) = start_usbpcap_capture_filtered(
             &hub_dev,
+            opts.usbpcap_addr,
+            true,
             Arc::clone(&backend_dyn),
             handle.subscribe_shutdown(),
         )?;
         println!(
-            "Streaming live USBPcap capture from {:?} via {}",
+            "Streaming live USBPcap capture from {:?} (dev_addr={:?}) via {}",
             hubs,
+            opts.usbpcap_addr,
             exe.display()
         );
     }
@@ -194,6 +216,7 @@ fn parse_cli_opts() -> Result<CliOpts, Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| StrBuf::from("http://127.0.0.1:5173,http://localhost:5173"));
     let mut opts = CliOpts {
         show_help: false,
+        show_ver: false,
         list_ports: false,
         list_usbpcap: false,
         bind_addr: env::var("ADAPTER_BRIDGE_ADDR")
@@ -217,6 +240,7 @@ fn parse_cli_opts() -> Result<CliOpts, Box<dyn std::error::Error>> {
         pcap_stdin: false,
         pcap_file: None,
         usbpcap_dev: None,
+        usbpcap_addr: None,
         record_path: None,
         record_max_mb: DEFAULT_RECORD_MAX_BYTES / (1024 * 1024),
     };
@@ -225,6 +249,7 @@ fn parse_cli_opts() -> Result<CliOpts, Box<dyn std::error::Error>> {
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "-h" | "--help" => opts.show_help = true,
+            "-V" | "--version" => opts.show_ver = true,
             "--list-ports" => opts.list_ports = true,
             "--usbpcap-list" => opts.list_usbpcap = true,
             "--no-web" => opts.no_web = true,
@@ -251,6 +276,9 @@ fn parse_cli_opts() -> Result<CliOpts, Box<dyn std::error::Error>> {
             "--record" => opts.record_path = Some(PathBuf::from(next_val(&mut args, "--record")?)),
             "--record-max-mb" => {
                 opts.record_max_mb = next_val(&mut args, "--record-max-mb")?.parse()?
+            }
+            "--usbpcap-dev" => {
+                opts.usbpcap_addr = Some(next_val(&mut args, "--usbpcap-dev")?.parse()?)
             }
             "--usbpcap" => {
                 let next_is_val = args.peek().is_some_and(|cand| !cand.starts_with('-'));
@@ -297,8 +325,12 @@ fn print_ports(list: &adapter_bridge::MidiPortList) {
 }
 
 fn print_help() {
-    println!("adapter_bridge - Local MIDI bridge, USB-MIDI capture pipe, and static UI host");
+    println!(
+        "adapter_bridge v{} - Local MIDI bridge, USB-MIDI capture pipe, and static UI host",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("Flags:");
+    println!("  -V, --version           Print version and exit");
     println!("  --list-ports            Print detected system MIDI input/output ports and exit");
     println!("  --addr <IP:PORT>        Loopback WS bind address (default 127.0.0.1:17440)");
     println!("  --token <TOKEN>         Pairing token (ephemeral random hex if omitted)");
@@ -316,6 +348,9 @@ fn print_help() {
     println!("  --usbpcap-list          List detected USBPcap root-hub interfaces and exit");
     println!(
         "  --usbpcap [TARGET]      Auto-capture all USBPcap hubs (`auto`, `1`, or `\\\\.\\USBPcap1`)"
+    );
+    println!(
+        "  --usbpcap-dev <ADDR>    Filter live USBPcap capture to a single USB device address"
     );
     println!("  --record <PATH>         Save all bidirectional MIDI/SysEx frames to JSONL file");
     println!("  --record-max-mb <MB>    Max capture file size in MiB (default 64)");

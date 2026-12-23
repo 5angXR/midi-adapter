@@ -41,14 +41,22 @@ export interface IntegritySpec {
 
 export type StreamTransform =
   | { kind: "Identity" }
-  | { kind: "GroupSplit"; chunk_bits: number; endian: Endian }
+  | {
+      kind: "GroupSplit";
+      data_bits: number;
+      groups_per_word: number;
+      order: BitOrder;
+    }
   | {
       kind: "MsbBlockPack";
       data_bytes_per_block: number;
       bit_order: BitOrder;
       msb_at_head: boolean;
     }
-  | { kind: "WasmHook"; plugin_id: number };
+  | {
+      kind: "WasmHook";
+      plugin_id: number;
+    };
 
 export interface BitLens {
   bit_offset: number;
@@ -128,12 +136,19 @@ export interface EnvelopeSpec {
   transforms: readonly StreamTransform[];
 }
 
+export interface TransactionSpecDto {
+  id: string;
+  name: string;
+  steps: readonly Record<string, unknown>[];
+}
+
 export interface MidiSpec {
   schema_version: number;
   // ast-grep-ignore: typescript-naming-device
   device: DevMeta;
   envelopes: Record<string, EnvelopeSpec>;
   parameters: readonly ParamSpec[];
+  transactions?: readonly TransactionSpecDto[];
 }
 
 export function getSpecDev(spec: MidiSpec): DevMeta {
@@ -163,7 +178,9 @@ export interface WireFrameDto {
 }
 
 export interface PcapEvtDto {
-  dir: "host_to_dev" | "dev_to_host";
+  dir: string;
+  bus: number;
+  dev_addr: number;
   ts_us: number;
   cable: number;
   bytes: readonly number[];
@@ -209,9 +226,20 @@ export interface QuietFrameDto {
 export interface CapturedLogEntry {
   seq: number;
   ts_ms: number;
+  bus: number;
+  dev_addr: number;
+  src_label: string;
   dir: "Host -> Dev" | "Dev -> Host";
   phase: "quiet" | "action";
   bytes: readonly number[];
+}
+
+export interface CaptureFilterCfg {
+  src_label: string;
+  dir: "all" | "h2d" | "d2h";
+  msg_kind: "all" | "sysex" | "channel";
+  sysex_prefix: string;
+  hide_realtime: boolean;
 }
 
 export type FieldRole =
@@ -360,6 +388,8 @@ export type WireDir = "HostToDev" | "DevToHost" | "RouterOut";
 export interface BinWsEvt {
   dir: WireDir;
   cable: number;
+  bus: number;
+  devAddr: number;
   tsUs: number;
   bytes: Uint8Array;
 }
@@ -368,6 +398,29 @@ export interface MidiPortListDto {
   inputs: readonly string[];
   outputs: readonly string[];
   active_desc: string;
+}
+
+export interface UsbpcapIfDto {
+  path: string;
+  desc: string;
+}
+
+export interface UsbpcapDevDto {
+  hub: string;
+  dev_addr: number;
+  label: string;
+}
+
+export interface UsbpcapStateDto {
+  bridge_ver: string;
+  available: boolean;
+  exe_path: string;
+  hubs: readonly UsbpcapIfDto[];
+  devs: readonly UsbpcapDevDto[];
+  active_desc: string;
+  record_path: string | null;
+  recorded_frames: number;
+  note: string;
 }
 
 export interface PortConnectCfg {
@@ -380,6 +433,7 @@ export interface PortConnectCfg {
 export type BridgeServerEvt =
   | { type: "pong" }
   | ({ type: "port_list" } & MidiPortListDto)
+  | ({ type: "usbpcap_state" } & UsbpcapStateDto)
   | { type: "state_snap"; devs: readonly DevSnap[]; routes: readonly RouteRule[] }
   | { type: "param_changed"; dev_id: string; param_id: string; raw_val: number }
   | { type: "pcap_ingested"; frame_cnt: number }

@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use adapter_bridge::{
     BridgeCfg, BridgeError, ClientCmd, LoopbackMitmBackend, MidiPortBackend, PortConnectCfg,
-    ServerEvt, TapEvt, UsbpcapIf, WasmiPluginHost, WireDir, build_usbpcap_args,
-    decode_bin_ws_frame, find_usbpcap_in_dirs, normalize_usbpcap_target, parse_usbpcap_interfaces,
+    ServerEvt, TapEvt, UsbpcapDev, UsbpcapIf, WasmiPluginHost, WireDir, build_usbpcap_args,
+    build_usbpcap_args_filtered, decode_bin_ws_frame, encode_bin_ws_frame, find_usbpcap_in_dirs,
+    normalize_usbpcap_target, parse_usbpcap_extcap_devs, parse_usbpcap_interfaces,
     pump_pcap_stream, record_tap_jsonl, start_bridge_server, start_static_web_server,
 };
 use adapter_core::PluginHost;
@@ -434,6 +435,45 @@ interface {value=\\\\.\\USBPcap2}{display=USBPcap2}\n";
         ]
     );
     assert!(parse_usbpcap_interfaces("").is_empty());
+
+    let extcap_cfg = "\
+value {arg=99}{value=3}{display=[3] USB Composite Device}{enabled=true}\n\
+value {arg=99}{value=3_1}{display=Voclas MIDI}{parent=3}{enabled=true}\n\
+value {arg=99}{value=5}{display=[5] USB Optical Mouse}{enabled=true}\n";
+    let parsed_devs = parse_usbpcap_extcap_devs(r"\\.\USBPcap1", extcap_cfg);
+    assert_eq!(
+        parsed_devs,
+        vec![
+            UsbpcapDev {
+                hub: StrBuf::from(r"\\.\USBPcap1"),
+                dev_addr: 3,
+                label: StrBuf::from("[3] USB Composite Device / Voclas MIDI"),
+            },
+            UsbpcapDev {
+                hub: StrBuf::from(r"\\.\USBPcap1"),
+                dev_addr: 5,
+                label: StrBuf::from("[5] USB Optical Mouse"),
+            },
+        ]
+    );
+    assert_eq!(
+        build_usbpcap_args_filtered(r"\\.\USBPcap1", Some(3)),
+        vec!["-d", r"\\.\USBPcap1", "--devices", "3", "-o", "-"]
+    );
+    assert_eq!(
+        build_usbpcap_args_filtered(r"\\.\USBPcap1", None),
+        vec!["-d", r"\\.\USBPcap1", "-A", "-o", "-"]
+    );
+
+    let bin = encode_bin_ws_frame(WireDir::DevToHost, 1, 2, 7, 123_456, &[0xF0, 0x7E, 0xF7]);
+    let decoded = decode_bin_ws_frame(&bin).unwrap();
+    assert_eq!(decoded.dir, WireDir::DevToHost);
+    assert_eq!(decoded.cable, 1);
+    assert_eq!(decoded.bus, 2);
+    assert_eq!(decoded.dev_addr, 7);
+    assert_eq!(decoded.ts_us, 123_456);
+    assert_eq!(decoded.midi, vec![0xF0, 0x7E, 0xF7]);
+
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -462,6 +502,8 @@ async fn bounded_jsonl_recorder_captures_and_enforces_size_cap() {
                 WireDir::DevToHost
             },
             cable: 0,
+            bus: 1,
+            dev_addr: 3,
             ts_us: u64::from(idx) * 1000,
             bytes: vec![0xF0, 0x21, 0x25, 0x7F, idx, 0xF7],
         });

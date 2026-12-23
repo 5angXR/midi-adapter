@@ -1,6 +1,8 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::string::String as StrBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use adapter_core::{MidiSpec, MidiStreamParser, ParserCfg, parse_hex_bytes, parse_pcap_usb_midi};
@@ -16,7 +18,9 @@ use tokio_tungstenite::tungstenite::http::StatusCode;
 
 use crate::error::BridgeError;
 use crate::mitm::{MidiPortBackend, TapEvt, now_us};
-use crate::protocol::{ClientCmd, ServerEvt, WireDir, encode_bin_ws_frame};
+use crate::pcap_pipe::{list_usbpcap_devs, start_usbpcap_capture_filtered};
+use crate::protocol::{ClientCmd, ServerEvt, UsbpcapStateEvt, WireDir, encode_bin_ws_frame};
+use crate::recorder::{DEFAULT_RECORD_MAX_BYTES, RecordFilter, record_tap_jsonl_filtered};
 use crate::wasm_host::WasmiPluginHost;
 
 /// Security and network configuration for the local WebSocket bridge daemon.
@@ -50,6 +54,32 @@ impl BridgeHandle {
     }
 }
 
+struct LiveCaptureState {
+    stop_tx: Option<watch::Sender<bool>>,
+    active_desc: StrBuf,
+    record_path: Option<StrBuf>,
+    recorded_cnt: Arc<AtomicU64>,
+}
+
+impl LiveCaptureState {
+    fn new() -> Self {
+        Self {
+            stop_tx: None,
+            active_desc: StrBuf::from("idle"),
+            record_path: None,
+            recorded_cnt: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn stop_active(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(true);
+        }
+        self.active_desc = StrBuf::from("idle");
+        self.record_path = None;
+    }
+}
+
 /// Starts the loopback-only, Origin+Token-authenticated WebSocket bridge server.
 pub async fn start_bridge_server(
     cfg: BridgeCfg,
@@ -63,6 +93,7 @@ pub async fn start_bridge_server(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let router = Arc::new(Mutex::new(RouterEngine::new()));
     let plugin_host = Arc::new(WasmiPluginHost::new());
+    let cap_mgr = Arc::new(Mutex::new(LiveCaptureState::new()));
 
     spawn_pacing_loop(
         Arc::clone(&router),
@@ -75,7 +106,15 @@ pub async fn start_bridge_server(
         Arc::clone(&plugin_host),
         shutdown_rx.clone(),
     );
-    spawn_accept_loop(listener, cfg, backend, router, plugin_host, shutdown_rx);
+    spawn_accept_loop(
+        listener,
+        cfg,
+        backend,
+        router,
+        plugin_host,
+        cap_mgr,
+        shutdown_rx,
+    );
 
     Ok(BridgeHandle {
         local_addr,
@@ -150,6 +189,8 @@ fn spawn_pacing_loop(
                         backend.emit_tap(TapEvt {
                             dir: WireDir::RouterOut,
                             cable: 0,
+                            bus: 0,
+                            dev_addr: 0,
                             ts_us: now_us(),
                             bytes,
                         });
@@ -171,6 +212,7 @@ fn spawn_accept_loop(
     backend: Arc<dyn MidiPortBackend>,
     router: Arc<Mutex<RouterEngine>>,
     plugin_host: Arc<WasmiPluginHost>,
+    cap_mgr: Arc<Mutex<LiveCaptureState>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
@@ -184,13 +226,16 @@ fn spawn_accept_loop(
                     let back_c = Arc::clone(&backend);
                     let rtr_c = Arc::clone(&router);
                     let host_c = Arc::clone(&plugin_host);
+                    let cap_c = Arc::clone(&cap_mgr);
                     let sd_c = shutdown_rx.clone();
                     tokio::spawn(async move {
-                        let _ = handle_ws_client(stream, cfg_c, back_c, rtr_c, host_c, sd_c).await;
+                        let _ = handle_ws_client(stream, cfg_c, back_c, rtr_c, host_c, cap_c, sd_c).await;
                     });
                 }
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
+                        let mut guard = cap_mgr.lock().await;
+                        guard.stop_active();
                         break;
                     }
                 }
@@ -205,6 +250,7 @@ async fn handle_ws_client(
     backend: Arc<dyn MidiPortBackend>,
     router: Arc<Mutex<RouterEngine>>,
     plugin_host: Arc<WasmiPluginHost>,
+    cap_mgr: Arc<Mutex<LiveCaptureState>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), BridgeError> {
     let ws = accept_hdr_async(stream, move |req: &Request, resp: Response| {
@@ -220,7 +266,7 @@ async fn handle_ws_client(
         tokio::select! {
             tap_res = tap_rx.recv() => {
                 if let Ok(tap) = tap_res {
-                    let bin = encode_bin_ws_frame(tap.dir, tap.cable, tap.ts_us, &tap.bytes);
+                    let bin = encode_bin_ws_frame(tap.dir, tap.cable, tap.bus, tap.dev_addr, tap.ts_us, &tap.bytes);
                     if sink.send(WsMsg::Binary(bin.into())).await.is_err() {
                         break;
                     }
@@ -231,7 +277,7 @@ async fn handle_ws_client(
                     break;
                 };
                 if let WsMsg::Text(text) = msg {
-                    let evt = dispatch_cmd(&text, &backend, &router, &plugin_host).await;
+                    let evt = dispatch_cmd(&text, &backend, &router, &plugin_host, &cap_mgr).await;
                     let json = to_json_str(&evt)?;
                     if sink.send(WsMsg::Text(json.into())).await.is_err() {
                         break;
@@ -296,6 +342,7 @@ async fn dispatch_cmd(
     backend: &Arc<dyn MidiPortBackend>,
     router: &Arc<Mutex<RouterEngine>>,
     plugin_host: &Arc<WasmiPluginHost>,
+    cap_mgr: &Arc<Mutex<LiveCaptureState>>,
 ) -> ServerEvt {
     let cmd: ClientCmd = match serde_json::from_str(text) {
         Ok(parsed) => parsed,
@@ -317,6 +364,30 @@ async fn dispatch_cmd(
             Ok(list) => ServerEvt::PortList(list),
             Err(err) => err_evt(format!("{err}")),
         },
+        ClientCmd::ListUsbpcap => build_usbpcap_state(cap_mgr, StrBuf::new()).await,
+        ClientCmd::StartUsbpcap {
+            hub,
+            dev_addr,
+            record_path,
+            ignore_realtime,
+        } => {
+            handle_start_usbpcap(
+                backend,
+                cap_mgr,
+                &hub,
+                dev_addr,
+                record_path,
+                ignore_realtime,
+            )
+            .await
+        }
+        ClientCmd::StopUsbpcap => {
+            {
+                let mut guard = cap_mgr.lock().await;
+                guard.stop_active();
+            }
+            build_usbpcap_state(cap_mgr, StrBuf::from("USB capture stopped")).await
+        }
         ClientCmd::LoadSpec { toml } => match MidiSpec::from_toml(&toml) {
             Ok(spec) => {
                 let mut guard = router.lock().await;
@@ -375,6 +446,101 @@ async fn dispatch_cmd(
     }
 }
 
+async fn handle_start_usbpcap(
+    backend: &Arc<dyn MidiPortBackend>,
+    cap_mgr: &Arc<Mutex<LiveCaptureState>>,
+    hub: &str,
+    dev_addr: Option<u16>,
+    record_path: Option<StrBuf>,
+    ignore_realtime: bool,
+) -> ServerEvt {
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let rec_cnt = Arc::new(AtomicU64::new(0));
+    let start_res = start_usbpcap_capture_filtered(
+        hub,
+        dev_addr,
+        ignore_realtime,
+        Arc::clone(backend),
+        stop_rx.clone(),
+    );
+    let (_exe, hubs) = match start_res {
+        Ok(res) => res,
+        Err(err) => return err_evt(format!("{err}")),
+    };
+
+    let clean_rec = record_path
+        .map(|s| StrBuf::from(s.trim()))
+        .filter(|s| !s.is_empty());
+    if let Some(ref path_str) = clean_rec {
+        let task = tokio::spawn(record_tap_jsonl_filtered(
+            PathBuf::from(path_str),
+            DEFAULT_RECORD_MAX_BYTES,
+            RecordFilter {
+                bus: None,
+                dev_addr,
+                ignore_realtime,
+            },
+            Arc::clone(&rec_cnt),
+            Arc::clone(backend),
+            stop_rx,
+        ));
+        drop(task);
+    }
+
+    let desc = match dev_addr {
+        Some(addr) => format!("capturing {} [dev #{}]", hubs.join(", "), addr),
+        None => format!("capturing {} (all devs)", hubs.join(", ")),
+    };
+    {
+        let mut guard = cap_mgr.lock().await;
+        guard.stop_active();
+        guard.stop_tx = Some(stop_tx);
+        guard.active_desc = desc.clone();
+        guard.record_path = clean_rec;
+        guard.recorded_cnt = rec_cnt;
+    }
+    build_usbpcap_state(cap_mgr, format!("Started: {desc}")).await
+}
+
+async fn build_usbpcap_state(cap_mgr: &Arc<Mutex<LiveCaptureState>>, note: StrBuf) -> ServerEvt {
+    let (active_desc, record_path, recorded_frames) = {
+        let guard = cap_mgr.lock().await;
+        (
+            guard.active_desc.clone(),
+            guard.record_path.clone(),
+            guard.recorded_cnt.load(Ordering::Relaxed),
+        )
+    };
+    match list_usbpcap_devs() {
+        Ok((exe, hubs, devs)) => ServerEvt::UsbpcapState(UsbpcapStateEvt {
+            bridge_ver: StrBuf::from(env!("CARGO_PKG_VERSION")),
+            available: !hubs.is_empty(),
+            exe_path: format!("{}", exe.display()),
+            hubs,
+            devs,
+            active_desc,
+            record_path,
+            recorded_frames,
+            note,
+        }),
+        Err(err) => ServerEvt::UsbpcapState(UsbpcapStateEvt {
+            bridge_ver: StrBuf::from(env!("CARGO_PKG_VERSION")),
+            available: false,
+            exe_path: StrBuf::new(),
+            hubs: Vec::new(),
+            devs: Vec::new(),
+            active_desc,
+            record_path,
+            recorded_frames,
+            note: if note.is_empty() {
+                format!("{err}")
+            } else {
+                note
+            },
+        }),
+    }
+}
+
 async fn state_snap_evt(router: &Arc<Mutex<RouterEngine>>) -> ServerEvt {
     let guard = router.lock().await;
     ServerEvt::StateSnap {
@@ -399,6 +565,8 @@ fn handle_replay(backend: &Arc<dyn MidiPortBackend>, dir: WireDir, hex: &str) ->
     backend.emit_tap(TapEvt {
         dir,
         cable: 0,
+        bus: 0,
+        dev_addr: 0,
         ts_us: now_us(),
         bytes,
     });
@@ -420,6 +588,8 @@ fn handle_ingest_pcap(backend: &Arc<dyn MidiPortBackend>, hex: &str) -> ServerEv
                 backend.emit_tap(TapEvt {
                     dir,
                     cable: evt.cable,
+                    bus: evt.bus,
+                    dev_addr: evt.dev_addr,
                     ts_us: evt.ts_us,
                     bytes: evt.bytes,
                 });

@@ -222,6 +222,8 @@ pub struct WireFrameDto {
 #[derive(Debug, Clone, Serialize)]
 pub struct PcapEvtDto {
     pub dir: StrBuf,
+    pub bus: u16,
+    pub dev_addr: u16,
     pub ts_us: u64,
     pub cable: u8,
     pub bytes: Vec<u8>,
@@ -747,6 +749,8 @@ fn handle_parse_pcap(bytes: &[u8]) -> WasmResp {
                 UsbDir::HostToDev => StrBuf::from("host_to_dev"),
                 UsbDir::DevToHost => StrBuf::from("dev_to_host"),
             },
+            bus: evt.bus,
+            dev_addr: evt.dev_addr,
             ts_us: evt.ts_us,
             cable: evt.cable,
             hex: format_hex_bytes(&evt.bytes),

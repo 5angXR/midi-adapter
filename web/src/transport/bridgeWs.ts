@@ -1,7 +1,7 @@
 import type { BinWsEvt, BridgeServerEvt, PortConnectCfg, WireDir } from "../types/protocol";
 import { attachWsHandlers, bytesToHex, toJsonStr, u8Len } from "../utils/platform";
 
-const BIN_HDR_LEN = 10;
+const BIN_HDR_LEN = 14;
 
 export function decodeBinWsFrame(raw: Uint8Array): BinWsEvt {
   if (u8Len(raw) < BIN_HDR_LEN) {
@@ -10,12 +10,18 @@ export function decodeBinWsFrame(raw: Uint8Array): BinWsEvt {
   const tag = raw[0] ?? 0;
   const dir: WireDir = tag === 0 ? "HostToDev" : tag === 1 ? "DevToHost" : "RouterOut";
   const cable = raw[1] ?? 0;
+  const bus = (((raw[2] ?? 0) << 8) | (raw[3] ?? 0)) >>> 0;
+  const devAddr = (((raw[4] ?? 0) << 8) | (raw[5] ?? 0)) >>> 0;
   const hi =
-    ((raw[2] ?? 0) * 16777216 + ((raw[3] ?? 0) << 16) + ((raw[4] ?? 0) << 8) + (raw[5] ?? 0)) >>> 0;
-  const lo =
     ((raw[6] ?? 0) * 16777216 + ((raw[7] ?? 0) << 16) + ((raw[8] ?? 0) << 8) + (raw[9] ?? 0)) >>> 0;
+  const lo =
+    ((raw[10] ?? 0) * 16777216 +
+      ((raw[11] ?? 0) << 16) +
+      ((raw[12] ?? 0) << 8) +
+      (raw[13] ?? 0)) >>>
+    0;
   const tsUs = hi * 4294967296 + lo;
-  return { dir, cable, tsUs, bytes: raw.subarray(BIN_HDR_LEN) };
+  return { dir, cable, bus, devAddr, tsUs, bytes: raw.subarray(BIN_HDR_LEN) };
 }
 
 export interface BridgeCallbacks {
@@ -39,6 +45,7 @@ export class BridgeWsClient {
       onOpen: (): void => {
         cbs.onStatus("connected");
         this.listPorts();
+        this.listUsbpcap();
       },
       onClose: (): void => {
         cbs.onStatus("disconnected");
@@ -86,6 +93,29 @@ export class BridgeWsClient {
 
   public disconnectPorts(): void {
     this.sendCmd({ type: "disconnect_ports" });
+  }
+
+  public listUsbpcap(): void {
+    this.sendCmd({ type: "list_usbpcap" });
+  }
+
+  public startUsbpcap(args: {
+    hub: string;
+    devAddr: number | null;
+    recordPath: string | null;
+    ignoreRealtime: boolean;
+  }): void {
+    this.sendCmd({
+      type: "start_usbpcap",
+      hub: args.hub,
+      dev_addr: args.devAddr,
+      record_path: args.recordPath,
+      ignore_realtime: args.ignoreRealtime,
+    });
+  }
+
+  public stopUsbpcap(): void {
+    this.sendCmd({ type: "stop_usbpcap" });
   }
 
   public removeRoute(idx: number): void {

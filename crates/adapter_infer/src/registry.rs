@@ -171,6 +171,7 @@ impl ProtocolLearner for HandshakePairLearner {
         let mut idx = 0usize;
         let mut step_num = 1usize;
 
+        let has_op_ann = ctx.annotations.find_role(FieldRole::Opcode).is_some();
         while idx < ctx.frames.len() {
             let curr = &ctx.frames[idx];
             if curr.dir != UsbDir::HostToDev || !is_sysex(&curr.bytes) {
@@ -178,7 +179,12 @@ impl ProtocolLearner for HandshakePairLearner {
                 continue;
             }
             let key = frame_group_key(&curr.bytes, ctx.annotations);
-            if chunk_keys.contains(&key) {
+            let is_chunk_member = if has_op_ann {
+                chunk_keys.iter().any(|ck| ck.tag == key.tag)
+            } else {
+                chunk_keys.contains(&key)
+            };
+            if is_chunk_member {
                 idx += 1;
                 continue;
             }
@@ -264,7 +270,8 @@ impl ProtocolLearner for ChunkStreamLearner {
         }
 
         let mut findings = Vec::new();
-        for (stream_idx, (_, indices)) in grouped.into_iter().enumerate() {
+        let has_op_ann = ctx.annotations.find_role(FieldRole::Opcode).is_some();
+        for (stream_idx, (key, indices)) in grouped.into_iter().enumerate() {
             if indices.len() < 3 {
                 continue;
             }
@@ -276,6 +283,16 @@ impl ProtocolLearner for ChunkStreamLearner {
             if frame_len < 6 {
                 continue;
             }
+            let has_short_tail = if has_op_ann && let Some(&last_idx) = indices.last() {
+                ctx.frames.iter().skip(last_idx + 1).any(|cand| {
+                    cand.dir == UsbDir::HostToDev
+                        && is_sysex(&cand.bytes)
+                        && cand.bytes.len() < frame_len
+                        && frame_group_key(&cand.bytes, ctx.annotations).tag == key.tag
+                })
+            } else {
+                false
+            };
             let first_seq = ctx.frames[indices[0]].seq;
             let solved_ck = solve_integrity(&raw_frames).ok().map(|s| s.spec);
             let profiles = profile_cluster(&raw_frames);
@@ -375,7 +392,7 @@ impl ProtocolLearner for ChunkStreamLearner {
                     addr_lens: addr_info.as_ref().map(|a| a.lens),
                     addr_start: addr_info.as_ref().map_or(0, |a| a.start),
                     addr_stride: addr_info.as_ref().map_or(0, |a| a.stride),
-                    pad_byte: Some(0x00),
+                    pad_byte: if has_short_tail { None } else { Some(0x00) },
                     ack_mask,
                     timeout_ms: 1500,
                     retries: 2,

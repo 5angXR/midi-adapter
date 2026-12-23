@@ -15,6 +15,8 @@ use crate::protocol::WireDir;
 pub struct TapEvt {
     pub dir: WireDir,
     pub cable: u8,
+    pub bus: u16,
+    pub dev_addr: u16,
     pub ts_us: u64,
     pub bytes: Vec<u8>,
 }
@@ -62,7 +64,7 @@ pub struct LoopbackMitmBackend {
 impl LoopbackMitmBackend {
     /// Creates a new loopback MITM proxy backend.
     pub fn new() -> Self {
-        let (tap_tx, _) = broadcast::channel(512);
+        let (tap_tx, _) = broadcast::channel(16_384);
         let (dev_tx, dev_rx) = mpsc::unbounded_channel();
         let (host_tx, host_rx) = mpsc::unbounded_channel();
         Self {
@@ -90,6 +92,8 @@ impl LoopbackMitmBackend {
         self.emit_tap(TapEvt {
             dir: WireDir::HostToDev,
             cable: 0,
+            bus: 0,
+            dev_addr: 0,
             ts_us: now_us(),
             bytes: bytes.to_vec(),
         });
@@ -103,6 +107,8 @@ impl LoopbackMitmBackend {
         self.emit_tap(TapEvt {
             dir: WireDir::DevToHost,
             cable: 0,
+            bus: 0,
+            dev_addr: 0,
             ts_us: now_us(),
             bytes: bytes.to_vec(),
         });
@@ -190,7 +196,7 @@ pub struct MidirBackend {
 impl MidirBackend {
     /// Creates an unconnected `midir` backend ready for port enumeration or live wiring.
     pub fn new() -> Self {
-        let (tap_tx, _) = broadcast::channel(512);
+        let (tap_tx, _) = broadcast::channel(16_384);
         Self {
             tap_tx,
             dev_in: Mutex::new(None),
@@ -406,6 +412,8 @@ fn forward_and_tap(
     let _ = tap_tx.send(TapEvt {
         dir,
         cable: 0,
+        bus: 0,
+        dev_addr: 0,
         ts_us,
         bytes: bytes.to_vec(),
     });

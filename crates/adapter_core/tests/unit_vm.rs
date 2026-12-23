@@ -359,6 +359,8 @@ fn pcap_usbpcap_and_usbmon_parse() {
 
     let mut urb = vec![0u8; 27];
     urb[0..2].copy_from_slice(&27u16.to_le_bytes());
+    urb[17..19].copy_from_slice(&1u16.to_le_bytes()); // bus = 1
+    urb[19..21].copy_from_slice(&4u16.to_le_bytes()); // dev_addr = 4
     urb[21] = 0x01; // OUT endpoint
     urb[22] = 0x03; // Bulk transfer
     urb[23..27].copy_from_slice(&8u32.to_le_bytes());
@@ -400,6 +402,8 @@ fn pcap_usbpcap_and_usbmon_parse() {
     let (_fmt, evts) = parse_pcap_usb_midi(&pcap).unwrap();
     assert_eq!(evts.len(), 1);
     assert_eq!(evts[0].dir, UsbDir::HostToDev);
+    assert_eq!(evts[0].bus, 1);
+    assert_eq!(evts[0].dev_addr, 4);
     assert_eq!(evts[0].ts_us, 1_000_250);
     assert_eq!(evts[0].bytes, vec![0xF0, 0x7E, 0x7F, 0x06, 0x01, 0xF7]);
 
@@ -458,6 +462,53 @@ fn pcap_usbpcap_and_usbmon_parse() {
         streamed_ng_evts.extend(stream_ng.push(chunk).unwrap());
     }
     assert_eq!(streamed_ng_evts, evts2);
+}
+
+#[test]
+fn multi_dev_sysex_reassembly_is_isolated() {
+    let mut reasm = adapter_core::UsbMidiReassembler::new();
+    let mut out = Vec::new();
+    // Interleave two SysEx frames on cable 0 from different USB dev_addrs (3 and 5).
+    reasm.push_usb_urb(
+        UsbDir::HostToDev,
+        1,
+        3,
+        10,
+        &[0x04, 0xF0, 0x21, 0x25],
+        &mut out,
+    );
+    reasm.push_usb_urb(
+        UsbDir::HostToDev,
+        1,
+        5,
+        11,
+        &[0x04, 0xF0, 0x7E, 0x7F],
+        &mut out,
+    );
+    reasm.push_usb_urb(
+        UsbDir::HostToDev,
+        1,
+        3,
+        12,
+        &[0x07, 0x01, 0x02, 0xF7],
+        &mut out,
+    );
+    reasm.push_usb_urb(
+        UsbDir::HostToDev,
+        1,
+        5,
+        13,
+        &[0x06, 0x06, 0xF7, 0x00],
+        &mut out,
+    );
+
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].bus, 1);
+    assert_eq!(out[0].dev_addr, 3);
+    assert_eq!(out[0].bytes, vec![0xF0, 0x21, 0x25, 0x01, 0x02, 0xF7]);
+    assert_eq!(out[1].bus, 1);
+    assert_eq!(out[1].dev_addr, 5);
+    assert_eq!(out[1].bytes, vec![0xF0, 0x7E, 0x7F, 0x06, 0xF7]);
 }
 
 #[test]
