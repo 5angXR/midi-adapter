@@ -282,3 +282,22 @@ body {
   padding: 6px 0;
   border-bottom: 1px solid #1e293b;
 }
+
+.guide-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 14px;
+}
+
+.guide-step {
+  background: #0f172a;
+  border: 1px solid #334155;
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+
+.guide-step h3 {
+  margin: 0 0 8px 0;
+  font-size: 15px;
+  color: #38bdf8;
+}

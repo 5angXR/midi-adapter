@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ConsoleAndRouter } from "./components/ConsoleAndRouter";
 import { ActionBtn, SelectInput, TextInput } from "./components/FormPrimitives";
+import { GuidePanel } from "./components/GuidePanel";
 import { LearningWorkbench } from "./components/LearningWorkbench";
 import { WasmClient } from "./engine/wasmClient";
 import { DEMO_AMP_SPEC_TOML, DEMO_PEDAL_SPEC_TOML } from "./presets/demoSpec";
@@ -34,7 +35,7 @@ import {
 
 export function App(): ReactElement {
   const [wasm, setWasm] = useState<WasmClient | null>(null);
-  const [activeView, setActiveView] = useState<"learn" | "console">("console");
+  const [activeView, setActiveView] = useState<"learn" | "console" | "guide">("console");
   const [specs, setSpecs] = useState<readonly MidiSpec[]>([]);
   const [snaps, setSnaps] = useState<readonly DevSnap[]>([]);
   const [routes, setRoutes] = useState<readonly RouteRule[]>([]);
@@ -352,6 +353,12 @@ export function App(): ReactElement {
             onClick={(): void => setActiveView("learn")}
           />
           <ActionBtn
+            className={activeView === "guide" ? "btn btn-primary" : "btn btn-secondary"}
+            label="Guide"
+            title="Open built-in quick start guide"
+            onClick={(): void => setActiveView("guide")}
+          />
+          <ActionBtn
             className="btn btn-secondary"
             label="WebMIDI"
             title="Enable browser WebMIDI ports"
@@ -504,6 +511,11 @@ export function App(): ReactElement {
             onParamChange={handleParamChange}
             onAddRoute={handleAddRoute}
             onRemoveRoute={handleRemoveRoute}
+          />
+        ) : activeView === "guide" ? (
+          <GuidePanel
+            onGoLearn={(): void => setActiveView("learn")}
+            onGoConsole={(): void => setActiveView("console")}
           />
         ) : (
           <LearningWorkbench

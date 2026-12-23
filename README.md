@@ -2,6 +2,10 @@
 
 A cross-platform universal MIDI/SysEx **protocol learning** workbench, declarative device adapter, and Any-to-Any real-time routing gateway built for personal self-use on a shared `#![no_std] + alloc` Rust core.
 
+- **Online Web App (PWA, zero install)**: https://5angxr.github.io/midi-adapter/
+- **Prebuilt Releases (optional local bridge)**: https://github.com/5angXR/midi-adapter/releases
+- **Complete User Guide (Chinese / 中文实战使用说明)**: [docs/USAGE.md](docs/USAGE.md)
+
 ## Core Architectural Guarantees
 
 1. **Zero Vendor Hardcoding**: No vendor names or device model enums exist in Rust core crates. All device protocol rules are represented via orthogonal mathematical operators and declarative `.midispec.toml` files that you learn, export, and reuse locally.
