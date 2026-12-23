@@ -204,9 +204,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --target wasm32-unknown-unknown --release -p adapter_wasm
 cp target/wasm32-unknown-unknown/release/adapter_wasm.wasm web/public/adapter_wasm.wasm
-npm --prefix web exec biome -- ci --config-path ../biome.json src
-npm --prefix web exec tsc -- -p ../tsconfig.json --noEmit
+npm --prefix web exec biome -- ci --config-path biome.json web/src
 npm --prefix web exec tsc -- -p tsconfig.json --noEmit
+npm --prefix web exec tsc -- -p web/tsconfig.json --noEmit
 npm --prefix web test
 npm --prefix web run build
 ast-grep scan --error

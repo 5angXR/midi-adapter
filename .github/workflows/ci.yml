@@ -95,10 +95,12 @@ jobs:
         run: npm --prefix web ci
 
       - name: Biome CI check
-        run: npm --prefix web exec biome -- ci --config-path ../biome.json src
+        run: npm --prefix web exec biome -- ci --config-path biome.json web/src
 
-      - name: TypeScript strict type check
-        run: npm --prefix web exec tsc -- -p tsconfig.json --noEmit
+      - name: TypeScript strict type check (root & web)
+        run: |
+          npm --prefix web exec tsc -- -p tsconfig.json --noEmit
+          npm --prefix web exec tsc -- -p web/tsconfig.json --noEmit
 
       - name: Run Vitest suite
         run: npm --prefix web test
