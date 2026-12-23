@@ -350,7 +350,7 @@ pub struct MergeParamArgs<'a> {
     pub dev_name: &'a str,
     pub sample_frame: &'a [u8],
     pub payload_span: FrameSpan,
-    pub integrity: IntegritySpec,
+    pub integrity: Option<IntegritySpec>,
     pub param_id: &'a str,
     pub param_label: &'a str,
     pub param_group: &'a str,
@@ -381,7 +381,7 @@ pub fn merge_learned_param(
         suffix: suffix_hex,
         request_frame: None,
         payload_span: span,
-        integrity: Some(args.integrity),
+        integrity: args.integrity,
         transforms: vec![args.inferred.transform],
         chunking: None,
     };

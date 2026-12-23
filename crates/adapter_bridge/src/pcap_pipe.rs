@@ -64,15 +64,19 @@ pub async fn pump_pcap_stream<R: AsyncRead + Unpin>(
     Ok(total_cnt)
 }
 
-/// Locates `USBPcapCMD` across explicit env override, `PATH`, OS program directories, and Windows registry.
-pub fn find_usbpcap_cmd() -> Option<PathBuf> {
+/// Collects all candidate `USBPcapCMD` paths in priority order (explicit env -> Registry -> PATH -> ProgramFiles).
+pub fn find_usbpcap_candidates() -> Vec<PathBuf> {
+    let mut cands = Vec::new();
     if let Some(explicit) = env::var_os("USBPCAP_CMD") {
         let cand = PathBuf::from(explicit);
         if cand.is_file() {
-            return Some(cand);
+            cands.push(cand);
         }
     }
     let mut dirs = Vec::new();
+    if let Some(reg_dir) = query_windows_usbpcap_dir() {
+        dirs.push(reg_dir);
+    }
     if let Some(path_var) = env::var_os("PATH") {
         dirs.extend(env::split_paths(&path_var));
     }
@@ -80,26 +84,44 @@ pub fn find_usbpcap_cmd() -> Option<PathBuf> {
         if let Some(base) = env::var_os(env_key) {
             let root = PathBuf::from(base);
             dirs.push(root.join("USBPcap"));
+        }
+    }
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Some(base) = env::var_os(env_key) {
+            let root = PathBuf::from(base);
             dirs.push(root.join("Wireshark").join("extcap"));
         }
     }
-    if let Some(reg_dir) = query_windows_usbpcap_dir() {
-        dirs.push(reg_dir);
+    for hit in find_all_usbpcap_in_dirs(&dirs) {
+        if !cands.contains(&hit) {
+            cands.push(hit);
+        }
     }
-    find_usbpcap_in_dirs(&dirs)
+    cands
 }
 
-/// Searches candidate directories for a `USBPcapCMD` binary.
+/// Locates the highest-priority `USBPcapCMD` executable on the system.
+pub fn find_usbpcap_cmd() -> Option<PathBuf> {
+    find_usbpcap_candidates().into_iter().next()
+}
+
+/// Searches candidate directories for the first `USBPcapCMD` binary.
 pub fn find_usbpcap_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
+    find_all_usbpcap_in_dirs(dirs).into_iter().next()
+}
+
+/// Returns all unique `USBPcapCMD` binaries found across candidate directories in priority order.
+pub fn find_all_usbpcap_in_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     for dir in dirs {
         for bin in USBPCAP_BIN_NAMES {
             let cand = dir.join(bin);
-            if cand.is_file() {
-                return Some(cand);
+            if cand.is_file() && !found.contains(&cand) {
+                found.push(cand);
             }
         }
     }
-    None
+    found
 }
 
 /// Normalizes shorthand hub specifiers (`"1"`, `"USBPcap1"`, `"auto"`, or full device path).
@@ -156,19 +178,28 @@ fn extract_braced_field(line: &str, key_prefix: &str) -> Option<StrBuf> {
     None
 }
 
-/// Lists all available `USBPcap` root-hub interfaces via `USBPcapCMD --extcap-interfaces`.
+/// Lists all available `USBPcap` root-hub interfaces, preferring the first candidate that reports hubs.
 pub fn list_usbpcap_interfaces() -> Result<(PathBuf, Vec<UsbpcapIf>), BridgeError> {
-    let exe = find_usbpcap_cmd().ok_or_else(|| {
-        BridgeError::Midi(StrBuf::from(
+    let cands = find_usbpcap_candidates();
+    let Some(first_exe) = cands.first().cloned() else {
+        return Err(BridgeError::Midi(StrBuf::from(
             "USBPcapCMD not found in PATH, ProgramFiles, or Windows Registry (install USBPcap or set USBPCAP_CMD)",
-        ))
-    })?;
-    let out = std::process::Command::new(&exe)
-        .arg("--extcap-interfaces")
-        .output()?;
-    let stdout = StrBuf::from_utf8_lossy(&out.stdout);
-    let ifs = parse_usbpcap_interfaces(&stdout);
-    Ok((exe, ifs))
+        )));
+    };
+    for exe in &cands {
+        let Ok(out) = std::process::Command::new(exe)
+            .arg("--extcap-interfaces")
+            .output()
+        else {
+            continue;
+        };
+        let stdout = StrBuf::from_utf8_lossy(&out.stdout);
+        let ifs = parse_usbpcap_interfaces(&stdout);
+        if !ifs.is_empty() {
+            return Ok((exe.clone(), ifs));
+        }
+    }
+    Ok((first_exe, Vec::new()))
 }
 
 /// Builds the `USBPcapCMD` argument vector for live streaming of all devices on a USB root hub.
@@ -182,19 +213,15 @@ pub fn build_usbpcap_args(hub_dev: &str) -> [StrBuf; 5] {
     ]
 }
 
-/// Spawns `USBPcapCMD -d <hub_dev> -A -o -` using dynamic binary discovery and streams MIDI traffic.
-pub fn spawn_usbpcap_stream(
+/// Spawns `USBPcapCMD -d <hub_dev> -A -o -` using a specific binary path and streams MIDI traffic.
+pub fn spawn_usbpcap_stream_with_exe(
+    exe: &std::path::Path,
     hub_dev: &str,
     backend: Arc<dyn MidiPortBackend>,
     shutdown_rx: watch::Receiver<bool>,
-) -> Result<(PathBuf, tokio::task::JoinHandle<Result<usize, BridgeError>>), BridgeError> {
-    let exe = find_usbpcap_cmd().ok_or_else(|| {
-        BridgeError::Midi(StrBuf::from(
-            "USBPcapCMD not found in PATH, ProgramFiles, or Windows Registry (install USBPcap or set USBPCAP_CMD)",
-        ))
-    })?;
+) -> Result<tokio::task::JoinHandle<Result<usize, BridgeError>>, BridgeError> {
     let args = build_usbpcap_args(hub_dev);
-    let mut child = Command::new(&exe)
+    let mut child = Command::new(exe)
         .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -209,6 +236,21 @@ pub fn spawn_usbpcap_stream(
         let _ = child.kill().await;
         res
     });
+    Ok(task)
+}
+
+/// Spawns `USBPcapCMD -d <hub_dev> -A -o -` using dynamic binary discovery and streams MIDI traffic.
+pub fn spawn_usbpcap_stream(
+    hub_dev: &str,
+    backend: Arc<dyn MidiPortBackend>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(PathBuf, tokio::task::JoinHandle<Result<usize, BridgeError>>), BridgeError> {
+    let exe = find_usbpcap_cmd().ok_or_else(|| {
+        BridgeError::Midi(StrBuf::from(
+            "USBPcapCMD not found in PATH, ProgramFiles, or Windows Registry (install USBPcap or set USBPCAP_CMD)",
+        ))
+    })?;
+    let task = spawn_usbpcap_stream_with_exe(&exe, hub_dev, backend, shutdown_rx)?;
     Ok((exe, task))
 }
 
@@ -219,8 +261,8 @@ pub fn start_usbpcap_capture(
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(PathBuf, Vec<StrBuf>), BridgeError> {
     let target = normalize_usbpcap_target(raw_target);
+    let (exe, ifs) = list_usbpcap_interfaces()?;
     if target == "auto" {
-        let (exe, ifs) = list_usbpcap_interfaces()?;
         if ifs.is_empty() {
             return Err(BridgeError::Midi(format!(
                 "USBPcapCMD found at {}, but no USBPcap root-hub interfaces exist. Install the USBPcap kernel driver (e.g. `winget install --id desowin.USBPcap`) and reboot Windows.",
@@ -229,23 +271,38 @@ pub fn start_usbpcap_capture(
         }
         let mut active_hubs = Vec::with_capacity(ifs.len());
         for iface in ifs {
-            let _ = spawn_usbpcap_stream(&iface.path, Arc::clone(&backend), shutdown_rx.clone())?;
+            let task = spawn_usbpcap_stream_with_exe(
+                &exe,
+                &iface.path,
+                Arc::clone(&backend),
+                shutdown_rx.clone(),
+            )?;
+            drop(task);
             active_hubs.push(iface.path);
         }
         return Ok((exe, active_hubs));
     }
-    let (exe, _task) = spawn_usbpcap_stream(&target, backend, shutdown_rx)?;
+    let task = spawn_usbpcap_stream_with_exe(&exe, &target, backend, shutdown_rx)?;
+    drop(task);
     Ok((exe, vec![target]))
 }
 
 #[cfg(windows)]
 fn query_windows_usbpcap_dir() -> Option<PathBuf> {
-    for key in [
-        r"HKLM\SOFTWARE\USBPcap",
-        r"HKLM\SOFTWARE\WOW6432Node\USBPcap",
+    for (key, val_name) in [
+        (r"HKLM\SOFTWARE\USBPcap", "InstallDir"),
+        (r"HKLM\SOFTWARE\WOW6432Node\USBPcap", "InstallDir"),
+        (
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\USBPcap",
+            "UninstallString",
+        ),
+        (
+            r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\USBPcap",
+            "UninstallString",
+        ),
     ] {
         let Ok(out) = std::process::Command::new("reg")
-            .args(["query", key, "/v", "InstallDir"])
+            .args(["query", key, "/v", val_name])
             .output()
         else {
             continue;
@@ -256,9 +313,17 @@ fn query_windows_usbpcap_dir() -> Option<PathBuf> {
         let text = StrBuf::from_utf8_lossy(&out.stdout);
         for line in text.lines() {
             if let Some((_, rhs)) = line.split_once("REG_SZ") {
-                let trimmed = rhs.trim();
-                if !trimmed.is_empty() {
-                    return Some(PathBuf::from(trimmed));
+                let cleaned = rhs.trim().trim_matches('"');
+                if cleaned.is_empty() {
+                    continue;
+                }
+                let path = PathBuf::from(cleaned);
+                if val_name == "UninstallString" {
+                    if let Some(parent) = path.parent() {
+                        return Some(parent.to_path_buf());
+                    }
+                } else {
+                    return Some(path);
                 }
             }
         }

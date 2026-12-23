@@ -55,6 +55,8 @@ impl UsbMidiReassembler {
     }
 
     /// Consumes a raw USB transfer payload of 4-byte USB-MIDI Event Packets.
+    /// Rejects transfers whose length or packet invariants do not conform to USB-MIDI 1.0,
+    /// preventing non-MIDI USB bulk devices from polluting captures.
     pub fn push_usb_payload(
         &mut self,
         dir: UsbDir,
@@ -62,12 +64,22 @@ impl UsbMidiReassembler {
         payload: &[u8],
         out: &mut Vec<CapturedMidiEvt>,
     ) {
-        for pkt in payload.as_chunks::<4>().0 {
+        if payload.is_empty() || !payload.len().is_multiple_of(4) {
+            return;
+        }
+        let chunks = payload.as_chunks::<4>().0;
+        if !chunks.iter().all(is_valid_usb_midi_pkt) {
+            return;
+        }
+        for pkt in chunks {
             let cable = (pkt[0] >> 4) & 0x0F;
             let cin = pkt[0] & 0x0F;
             match cin {
                 0x04 => {
                     let buf = self.sysex_bufs.entry((dir, cable)).or_default();
+                    if pkt[1] == 0xF0 {
+                        buf.clear();
+                    }
                     buf.extend_from_slice(&pkt[1..4]);
                 }
                 0x05 => {
@@ -311,6 +323,26 @@ fn extract_urb_payload(linktype: u32, pkt: &[u8]) -> Option<(UsbDir, &[u8])> {
     }
 }
 
+fn is_valid_usb_midi_pkt(pkt: &[u8; 4]) -> bool {
+    let cin = pkt[0] & 0x0F;
+    let b1 = pkt[1];
+    let b2 = pkt[2];
+    let b3 = pkt[3];
+    match cin {
+        0x00 => b1 == 0 && b2 == 0 && b3 == 0,
+        0x02 => (b1 == 0xF1 || b1 == 0xF3) && b2 < 0x80 && b3 == 0,
+        0x03 => b1 == 0xF2 && b2 < 0x80 && b3 < 0x80,
+        0x04 => (b1 == 0xF0 || b1 < 0x80) && b2 < 0x80 && b3 < 0x80,
+        0x05 => (b1 == 0xF7 || b1 == 0xF6) && b2 == 0 && b3 == 0,
+        0x06 => (b1 == 0xF0 || b1 < 0x80) && b2 == 0xF7 && b3 == 0,
+        0x07 => (b1 == 0xF0 || b1 < 0x80) && b2 < 0x80 && b3 == 0xF7,
+        0x08 | 0x09 | 0x0A | 0x0B | 0x0E => (b1 >> 4) == cin && b2 < 0x80 && b3 < 0x80,
+        0x0C | 0x0D => (b1 >> 4) == cin && b2 < 0x80 && b3 == 0,
+        0x0F => b1 >= 0xF8 && b2 == 0 && b3 == 0,
+        _ => false,
+    }
+}
+
 fn extract_usbpcap(pkt: &[u8]) -> Option<(UsbDir, &[u8])> {
     if pkt.len() < 27 {
         return None;
@@ -319,15 +351,20 @@ fn extract_usbpcap(pkt: &[u8]) -> Option<(UsbDir, &[u8])> {
     if hdr_len < 27 || hdr_len >= pkt.len() {
         return None;
     }
+    // USB-MIDI 1.0 streams use Bulk (3) endpoints; exclude HID/mouse/keyboard Interrupt (1).
     let transfer = pkt[22];
-    if transfer != 1 && transfer != 3 {
+    if transfer != 3 {
         return None;
     }
+    let info = pkt[16];
     let endpoint = pkt[21];
-    let dir = if (endpoint & 0x80) != 0 {
-        UsbDir::DevToHost
-    } else {
-        UsbDir::HostToDev
+    let is_in = (endpoint & 0x80) != 0;
+    let is_pdo_to_fdo = (info & 0x01) != 0;
+    // Keep only payload-carrying phase: OUT Host->Dev (FDO->PDO) and IN Dev->Host (PDO->FDO).
+    let dir = match (is_in, is_pdo_to_fdo) {
+        (false, false) => UsbDir::HostToDev,
+        (true, true) => UsbDir::DevToHost,
+        _ => return None,
     };
     let data_len =
         usize::try_from(u32::from_le_bytes([pkt[23], pkt[24], pkt[25], pkt[26]])).ok()?;

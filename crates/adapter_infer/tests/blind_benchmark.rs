@@ -449,7 +449,7 @@ fn merge_learned_param_accumulates_multiple_params_and_snapshot() {
                 start_from_head: 5,
                 end_from_tail: 2,
             },
-            integrity,
+            integrity: Some(integrity),
             param_id: "amp.drive",
             param_label: "Drive",
             param_group: "Amp",
@@ -488,7 +488,7 @@ fn merge_learned_param_accumulates_multiple_params_and_snapshot() {
                 start_from_head: 5,
                 end_from_tail: 2,
             },
-            integrity,
+            integrity: Some(integrity),
             param_id: "amp.bypass",
             param_label: "Bypass",
             param_group: "Amp",
@@ -522,7 +522,7 @@ fn merge_learned_param_accumulates_multiple_params_and_snapshot() {
                 start_from_head: 5,
                 end_from_tail: 2,
             },
-            integrity,
+            integrity: Some(integrity),
             param_id: "amp.drive",
             param_label: "Drive",
             param_group: "Amp",
@@ -546,4 +546,47 @@ fn merge_learned_param_accumulates_multiple_params_and_snapshot() {
     };
     assert_eq!(sysex.write_envelope.as_deref(), Some("param_write"));
     assert_eq!(sysex.snapshot_envelope.as_deref(), Some("patch_dump"));
+
+    // Verify checksum-free (`integrity: None`) devices merge and roundtrip cleanly.
+    let no_ck_sample = [0xF0u8, 0x00, 0x21, 0x45, 0x10, 0x00, 0x40, 0xF7];
+    let no_ck_inf = InferredParam {
+        transform: StreamTransform::Identity,
+        lens: BitLens {
+            bit_offset: 8,
+            bit_width: 7,
+            signed: false,
+            endian: Endian::Little,
+        },
+        min_val: 0,
+        max_val: 127,
+        score: 100.0,
+    };
+    let no_ck_spec = merge_learned_param(
+        None,
+        MergeParamArgs {
+            dev_id: "simple-dev",
+            dev_name: "Simple Dev",
+            sample_frame: &no_ck_sample,
+            payload_span: FrameSpan {
+                start_from_head: 5,
+                end_from_tail: 1,
+            },
+            integrity: None,
+            param_id: "vol",
+            param_label: "Volume",
+            param_group: "Main",
+            scale: ScaleSpec::Linear {
+                raw_min: 0,
+                raw_max: 127,
+                phys_min: 0.0,
+                phys_max: 100.0,
+                unit: StrBuf::from("%"),
+            },
+            inferred: &no_ck_inf,
+            is_snapshot: false,
+        },
+    )
+    .unwrap();
+    let replay = build_midpoint_replay(&no_ck_spec, "vol", 0, 127).unwrap();
+    assert_eq!(replay, vec![0xF0, 0x00, 0x21, 0x45, 0x10, 0x00, 63, 0xF7]);
 }

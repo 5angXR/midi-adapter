@@ -206,6 +206,14 @@ export interface QuietFrameDto {
   bytes: readonly number[];
 }
 
+export interface CapturedLogEntry {
+  seq: number;
+  ts_ms: number;
+  dir: "Host -> Dev" | "Dev -> Host";
+  phase: "quiet" | "action";
+  bytes: readonly number[];
+}
+
 export type WasmResp =
   | {
       status: "spec_loaded";

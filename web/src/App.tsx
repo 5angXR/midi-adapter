@@ -13,10 +13,10 @@ import type { WebMidiPorts } from "./transport/webMidi";
 import { WebMidiTransport } from "./transport/webMidi";
 import type {
   BridgeServerEvt,
+  CapturedLogEntry,
   DevSnap,
   MidiPortListDto,
   MidiSpec,
-  QuietFrameDto,
   RouteRule,
 } from "./types/protocol";
 import { getSpecDev } from "./types/protocol";
@@ -42,8 +42,7 @@ export function App(): ReactElement {
   const [savedSpecs, setSavedSpecs] = useState<Record<string, string>>(() => loadSavedSpecs());
   const [pendingCnt, setPendingCnt] = useState<number>(0);
   const [tomlDraft, setTomlDraft] = useState<string>(DEMO_AMP_SPEC_TOML);
-  const [liveFrames, setLiveFrames] = useState<readonly (readonly number[])[]>([]);
-  const [quietFrames, setQuietFrames] = useState<readonly QuietFrameDto[]>([]);
+  const [captureLog, setCaptureLog] = useState<readonly CapturedLogEntry[]>([]);
   const [capturePhase, setCapturePhase] = useState<"idle" | "quiet" | "action">("idle");
   const [bridgeAddr, setBridgeAddr] = useState<string>(
     () => readUrlParam("bridge") || "127.0.0.1:17440",
@@ -66,6 +65,7 @@ export function App(): ReactElement {
   const bleRef = useRef<BleMidiTransport>(new BleMidiTransport());
   const bridgeRef = useRef<BridgeWsClient>(new BridgeWsClient());
   const phaseRef = useRef<"idle" | "quiet" | "action">("idle");
+  const seqRef = useRef<number>(0);
   const wasmRef = useRef<WasmClient | null>(null);
   const boundIdsRef = useRef<{ devId: string; ctrlId: string }>({
     devId: "generic-amp-v1",
@@ -84,26 +84,36 @@ export function App(): ReactElement {
     writeRef(boundIdsRef, { devId: boundDevId, ctrlId: boundCtrlId });
   }, [boundDevId, boundCtrlId]);
 
-  const recordInboundBytes = useCallback((bytes: Uint8Array, sourceDevId: string): void => {
-    const arr = Array.from(bytes);
-    const phase = readRef(phaseRef);
-    if (phase === "quiet") {
-      setQuietFrames((prev) => [...prev.slice(-299), { ts_ms: Date.now(), bytes: arr }]);
-    } else {
-      setLiveFrames((prev) => [...prev.slice(-499), arr]);
-    }
-    const client = readRef(wasmRef);
-    if (client !== null && sourceDevId !== "") {
-      const resp = client.feedInbound(sourceDevId, arr);
-      if (resp.status === "inbound") {
-        const st = client.getState();
-        if (st.status === "state") {
-          setSnaps(st.devs);
-          setPendingCnt(st.pending_cnt);
+  const recordInboundBytes = useCallback(
+    (bytes: Uint8Array, sourceDevId: string, dir: "Host -> Dev" | "Dev -> Host"): void => {
+      const arr = Array.from(bytes);
+      const phase = readRef(phaseRef);
+      if (phase === "quiet" || phase === "action") {
+        const nextSeq = readRef(seqRef) + 1;
+        writeRef(seqRef, nextSeq);
+        const entry: CapturedLogEntry = {
+          seq: nextSeq,
+          ts_ms: Date.now(),
+          dir,
+          phase,
+          bytes: arr,
+        };
+        setCaptureLog((prev) => [...prev.slice(-1999), entry]);
+      }
+      const client = readRef(wasmRef);
+      if (client !== null && sourceDevId !== "") {
+        const resp = client.feedInbound(sourceDevId, arr);
+        if (resp.status === "inbound") {
+          const st = client.getState();
+          if (st.status === "state") {
+            setSnaps(st.devs);
+            setPendingCnt(st.pending_cnt);
+          }
         }
       }
-    }
-  }, []);
+    },
+    [],
+  );
 
   const connectBridge = useCallback(
     (addr: string, token: string): void => {
@@ -120,7 +130,8 @@ export function App(): ReactElement {
           }
         },
         onBin: (evt): void => {
-          recordInboundBytes(evt.bytes, readRef(boundIdsRef).devId);
+          const dirLabel = evt.dir === "HostToDev" ? "Host -> Dev" : "Dev -> Host";
+          recordInboundBytes(evt.bytes, readRef(boundIdsRef).devId, dirLabel);
         },
       });
     },
@@ -193,8 +204,8 @@ export function App(): ReactElement {
           inId,
           outId,
           ctrlId,
-          (bytes): void => recordInboundBytes(bytes, readRef(boundIdsRef).devId),
-          (bytes): void => recordInboundBytes(bytes, readRef(boundIdsRef).ctrlId),
+          (bytes): void => recordInboundBytes(bytes, readRef(boundIdsRef).devId, "Dev -> Host"),
+          (bytes): void => recordInboundBytes(bytes, readRef(boundIdsRef).ctrlId, "Host -> Dev"),
         );
       } catch (err) {
         setConnStatus(`webmidi bind err: ${errToText(err)}`);
@@ -223,7 +234,7 @@ export function App(): ReactElement {
   const handleConnectBleMidi = async (): Promise<void> => {
     try {
       await readRef(bleRef).connect((bytes): void => {
-        recordInboundBytes(bytes, readRef(boundIdsRef).devId);
+        recordInboundBytes(bytes, readRef(boundIdsRef).devId, "Dev -> Host");
       });
       setConnStatus("ble-midi connected");
     } catch (err) {
@@ -320,7 +331,7 @@ export function App(): ReactElement {
   };
 
   const handleStartQuiet = (): void => {
-    setQuietFrames([]);
+    setCaptureLog((prev) => prev.filter((item) => item.phase !== "quiet"));
     setCapturePhase("quiet");
     window.setTimeout((): void => {
       setCapturePhase((curr) => (curr === "quiet" ? "idle" : curr));
@@ -520,16 +531,15 @@ export function App(): ReactElement {
         ) : (
           <LearningWorkbench
             wasm={wasm}
-            liveFrames={liveFrames}
-            quietFrames={quietFrames}
+            captureLog={captureLog}
             capturePhase={capturePhase}
             onStartQuiet={handleStartQuiet}
             onToggleAction={(): void =>
               setCapturePhase((prev) => (prev === "action" ? "idle" : "action"))
             }
             onClearCapture={(): void => {
-              setLiveFrames([]);
-              setQuietFrames([]);
+              setCaptureLog([]);
+              writeRef(seqRef, 0);
               setCapturePhase("idle");
             }}
             onReplayWire={sendWireFrame}

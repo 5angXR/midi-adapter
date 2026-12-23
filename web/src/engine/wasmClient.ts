@@ -253,7 +253,7 @@ export class WasmClient {
     devName: string;
     sampleFrame: readonly number[];
     payloadSpan: FrameSpan;
-    integrity: IntegritySpec;
+    integrity: IntegritySpec | null;
     paramId: string;
     paramLabel: string;
     paramGroup: string;

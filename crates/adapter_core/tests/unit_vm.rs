@@ -369,6 +369,32 @@ fn pcap_usbpcap_and_usbmon_parse() {
     pcap.extend_from_slice(&(urb.len() as u32).to_le_bytes());
     pcap.extend_from_slice(&urb);
 
+    // Append a mouse/HID Interrupt URB and a non-MIDI Bulk URB to ensure both are rejected.
+    let mut mouse_urb = vec![0u8; 27];
+    mouse_urb[0..2].copy_from_slice(&27u16.to_le_bytes());
+    mouse_urb[16] = 0x01; // PDO->FDO
+    mouse_urb[21] = 0x82; // IN endpoint
+    mouse_urb[22] = 0x01; // Interrupt transfer (HID mouse)
+    mouse_urb[23..27].copy_from_slice(&4u32.to_le_bytes());
+    mouse_urb.extend_from_slice(&[0x0B, 0xB0, 0x07, 0x40]);
+    pcap.extend_from_slice(&2u32.to_le_bytes());
+    pcap.extend_from_slice(&0u32.to_le_bytes());
+    pcap.extend_from_slice(&(mouse_urb.len() as u32).to_le_bytes());
+    pcap.extend_from_slice(&(mouse_urb.len() as u32).to_le_bytes());
+    pcap.extend_from_slice(&mouse_urb);
+
+    let mut bogus_bulk = vec![0u8; 27];
+    bogus_bulk[0..2].copy_from_slice(&27u16.to_le_bytes());
+    bogus_bulk[21] = 0x02; // OUT endpoint
+    bogus_bulk[22] = 0x03; // Bulk transfer (non-MIDI device)
+    bogus_bulk[23..27].copy_from_slice(&4u32.to_le_bytes());
+    bogus_bulk.extend_from_slice(&[0x0B, 0xFF, 0xAA, 0x99]);
+    pcap.extend_from_slice(&3u32.to_le_bytes());
+    pcap.extend_from_slice(&0u32.to_le_bytes());
+    pcap.extend_from_slice(&(bogus_bulk.len() as u32).to_le_bytes());
+    pcap.extend_from_slice(&(bogus_bulk.len() as u32).to_le_bytes());
+    pcap.extend_from_slice(&bogus_bulk);
+
     let (_fmt, evts) = parse_pcap_usb_midi(&pcap).unwrap();
     assert_eq!(evts.len(), 1);
     assert_eq!(evts[0].dir, UsbDir::HostToDev);

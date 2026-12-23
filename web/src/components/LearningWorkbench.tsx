@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import type { WasmClient } from "../engine/wasmClient";
 import type {
   BitLens,
+  CapturedLogEntry,
   ClusterAnalysisDto,
   ColProfileDto,
   Endian,
@@ -18,59 +19,51 @@ import {
   errToText,
   isNumNaN,
   readFileAsBytes,
+  toJsonStr,
 } from "../utils/platform";
 import { ActionBtn, FilePickBtn, SelectInput, TextInput } from "./FormPrimitives";
 
-function buildDemoCapture(): { quiet: QuietFrameDto[]; active: number[][] } {
-  const quiet: QuietFrameDto[] = [];
-  for (let i = 0; i < 4; i += 1) {
-    quiet.push({ ts_ms: i * 1000, bytes: [0xf0, 0x00, 0x21, 0x45, 0x01, i, 0xf7] });
-  }
+function buildDemoCapture(): {
+  quiet: readonly QuietFrameDto[];
+  active: readonly (readonly number[])[];
+} {
+  const quiet: QuietFrameDto[] = [0, 1, 2, 3].map((seq) => ({
+    ts_ms: seq * 250,
+    bytes: [0xf0, 0x00, 0x21, 0x45, 0x01, seq, 0xf7],
+  }));
   const active: number[][] = [];
   for (let step = 0; step < 12; step += 1) {
-    if (step % 3 === 0) {
-      active.push([0xf0, 0x00, 0x21, 0x45, 0x01, (step + 5) & 0x7f, 0xf7]);
-    }
-    const rawVal = Math.floor((step * 2047) / 11);
-    const raw = [0x11, (rawVal & 0x07) << 5, (rawVal >> 3) & 0xff, 0x44];
-    let msbByte = 0;
-    for (let idx = 0; idx < 4; idx += 1) {
-      msbByte |= (((raw[idx] ?? 0) >> 7) & 1) << idx;
-    }
-    const wire = [
-      0xf0,
-      0x00,
-      0x21,
-      0x45,
-      0x12,
-      msbByte,
-      (raw[0] ?? 0) & 0x7f,
-      (raw[1] ?? 0) & 0x7f,
-      (raw[2] ?? 0) & 0x7f,
-      (raw[3] ?? 0) & 0x7f,
-    ];
+    const val = Math.round((step * 2047) / 11);
+    const b0 = 0x01;
+    const b1 = 0x04;
+    const b2 = val & 0xff;
+    const b3 = (val >> 8) & 0xff;
+    const msb =
+      ((b0 >> 7) & 1) | (((b1 >> 7) & 1) << 1) | (((b2 >> 7) & 1) << 2) | (((b3 >> 7) & 1) << 3);
+    const wire = [0xf0, 0x00, 0x21, 0x45, 0x12, msb, b0 & 0x7f, b1 & 0x7f, b2 & 0x7f, b3 & 0x7f];
     let sum = 0;
     for (let idx = 1; idx < arrLen(wire); idx += 1) {
-      sum = (sum + (wire[idx] ?? 0)) % 128;
+      const byte = wire[idx];
+      if (byte !== undefined) {
+        sum += byte;
+      }
     }
-    wire.push((128 - sum) % 128, 0xf7);
+    const ck = (128 - (sum % 128)) & 0x7f;
+    wire.push(ck, 0xf7);
     active.push(wire);
   }
   return { quiet, active };
 }
 
 function heatColor(prof: ColProfileDto): string {
-  if (prof.role === "eox") {
-    return "#334155";
-  }
-  if (prof.role === "static_hdr") {
+  if (prof.role === "static_hdr" || prof.role === "eox") {
     return "#1e293b";
   }
   if (prof.role === "integrity_cand") {
-    return "#b45309";
+    return "#991b1b";
   }
   if (prof.role === "seq_ctr") {
-    return "#4f46e5";
+    return "#92400e";
   }
   const intensity = Math.min(1, prof.entropy_bits / 4);
   return `rgba(16, 185, 129, ${0.25 + intensity * 0.65})`;
@@ -111,10 +104,31 @@ function buildScaleSpec(
   };
 }
 
+function resolveClusterBounds(cluster: ClusterAnalysisDto): { payStart: number; ckEnd: number } {
+  if (cluster.integrity !== null) {
+    const payStart = Math.max(
+      arrLen(cluster.static_prefix),
+      cluster.integrity.input_span.start_from_head,
+    );
+    const ckEnd = cluster.frame_len - cluster.integrity.target_span.start_from_head;
+    return { payStart, ckEnd };
+  }
+  const safePrefix = Math.min(arrLen(cluster.static_prefix), Math.max(1, cluster.frame_len - 2));
+  return { payStart: safePrefix, ckEnd: 1 };
+}
+
+function formatCaptureText(entries: readonly CapturedLogEntry[]): string {
+  return entries
+    .map(
+      (entry) =>
+        `#${entry.seq} [${entry.phase}] [${entry.dir}] ts=${entry.ts_ms} (${arrLen(entry.bytes)}B): ${bytesToHex(new Uint8Array(entry.bytes))}`,
+    )
+    .join("\n");
+}
+
 export function LearningWorkbench(props: {
   wasm: WasmClient;
-  liveFrames: readonly (readonly number[])[];
-  quietFrames: readonly QuietFrameDto[];
+  captureLog: readonly CapturedLogEntry[];
   capturePhase: "idle" | "quiet" | "action";
   onStartQuiet: () => void;
   onToggleAction: () => void;
@@ -126,6 +140,7 @@ export function LearningWorkbench(props: {
   const [clusters, setClusters] = useState<readonly ClusterAnalysisDto[]>([]);
   const [bgCnt, setBgCnt] = useState<number>(0);
   const [selIdx, setSelIdx] = useState<number>(0);
+  const [logFilter, setLogFilter] = useState<string>("all");
   const [inferred, setInferred] = useState<InferredParamDto | null>(null);
   const [snapLens, setSnapLens] = useState<BitLens | null>(null);
   const [snapBaseFrame, setSnapBaseFrame] = useState<readonly number[] | null>(null);
@@ -146,7 +161,7 @@ export function LearningWorkbench(props: {
   const [unit, setUnit] = useState<string>("");
   const [inferMode, setInferMode] = useState<string>("sweep");
   const [statusMsg, setStatusMsg] = useState<string>(
-    "Record quiet baseline + knob motion, or import a .pcap/.pcapng capture.",
+    "Click Record Knob / Switch (or Record Quiet 3s first), or import a .pcap/.pcapng capture.",
   );
 
   useEffect((): (() => void) | undefined => {
@@ -154,14 +169,23 @@ export function LearningWorkbench(props: {
       return undefined;
     }
     const timer = window.setTimeout((): void => {
-      setStatusMsg("Quiet baseline captured (3s). Next: record a knob sweep or switch toggle.");
+      setStatusMsg("Quiet baseline captured (3s). Next: click 2. Record Knob / Switch.");
     }, 3000);
     return (): void => window.clearTimeout(timer);
   }, [props.capturePhase]);
 
+  const quietEntries = props.captureLog.filter((item) => item.phase === "quiet");
+  const actionEntries = props.captureLog.filter((item) => item.phase === "action");
+  const quietFrames: readonly QuietFrameDto[] = quietEntries.map((item) => ({
+    ts_ms: item.ts_ms,
+    bytes: item.bytes,
+  }));
+  const actionFrames: readonly (readonly number[])[] = actionEntries.map((item) => item.bytes);
+
   const runAnalysis = (
     quiet: readonly QuietFrameDto[],
     active: readonly (readonly number[])[],
+    note: string,
   ): void => {
     const resp = props.wasm.analyzeCapture(quiet, active);
     if (resp.status === "capture_analyzed") {
@@ -170,12 +194,29 @@ export function LearningWorkbench(props: {
       setSelIdx(0);
       setInferred(null);
       setSnapLens(null);
+      const prefixNote = note === "" ? "" : `${note} `;
       setStatusMsg(
-        `Filtered ${resp.bg_pattern_cnt} background heartbeat(s); found ${arrLen(resp.clusters)} frame cluster(s).`,
+        `${prefixNote}Filtered ${resp.bg_pattern_cnt} background heartbeat(s); found ${arrLen(resp.clusters)} frame cluster(s).`,
       );
     } else if (resp.status === "err") {
       setStatusMsg(`Analysis error: ${resp.detail}`);
     }
+  };
+
+  const handleAnalyzeClick = (): void => {
+    if (arrLen(actionFrames) === 0 && arrLen(quietFrames) > 0) {
+      runAnalysis(
+        [],
+        quietEntries.map((item) => item.bytes),
+        "Action bucket empty; analyzed Quiet frames directly.",
+      );
+      return;
+    }
+    if (arrLen(actionFrames) === 0) {
+      setStatusMsg("No captured frames yet. Click 2. Record Knob / Switch first.");
+      return;
+    }
+    runAnalysis(quietFrames, actionFrames, "");
   };
 
   const handlePcapUpload = async (file: File): Promise<void> => {
@@ -184,8 +225,11 @@ export function LearningWorkbench(props: {
       const parsed = props.wasm.parsePcap(bytes);
       if (parsed.status === "pcap_parsed") {
         const frames = parsed.evts.map((evt) => evt.bytes);
-        setStatusMsg(`Parsed ${arrLen(frames)} MIDI frame(s) from ${parsed.format}.`);
-        runAnalysis(props.quietFrames, frames);
+        runAnalysis(
+          quietFrames,
+          frames,
+          `Parsed ${arrLen(frames)} MIDI frame(s) from ${parsed.format}.`,
+        );
       } else if (parsed.status === "err") {
         setStatusMsg(`Capture parse error: ${parsed.detail}`);
       }
@@ -197,15 +241,15 @@ export function LearningWorkbench(props: {
   const selCluster = clusters[selIdx];
 
   const handleInfer = (): void => {
-    if (selCluster === undefined || selCluster.integrity === null) {
-      setStatusMsg("Select a cluster with a solved checksum algorithm first.");
+    if (selCluster === undefined) {
+      setStatusMsg("Select a frame cluster first.");
       return;
     }
-    const payStart = Math.max(
-      arrLen(selCluster.static_prefix),
-      selCluster.integrity.input_span.start_from_head,
-    );
-    const ckEnd = selCluster.frame_len - selCluster.integrity.target_span.start_from_head;
+    const { payStart, ckEnd } = resolveClusterBounds(selCluster);
+    if (selCluster.frame_len <= payStart + ckEnd) {
+      setStatusMsg("Selected cluster has no variable payload bytes to solve.");
+      return;
+    }
     if (inferMode === "snapshot") {
       if (snapBaseFrame === null || snapTweakFrame === null) {
         setStatusMsg("Capture Base Dump and Tweaked Dump first.");
@@ -246,8 +290,10 @@ export function LearningWorkbench(props: {
       if (top !== undefined) {
         setInferred(top);
         setSnapLens(null);
+        const ckMode =
+          selCluster.integrity === null ? "checksum-free" : selCluster.integrity.alg.kind;
         setStatusMsg(
-          `Learned ${top.lens.bit_width}-bit ${top.lens.endian} lens at bit ${top.lens.bit_offset} (${top.min_val}..${top.max_val}).`,
+          `Learned ${top.lens.bit_width}-bit ${top.lens.endian} lens at bit ${top.lens.bit_offset} (${top.min_val}..${top.max_val}, ${ckMode}).`,
         );
       } else {
         setStatusMsg("No parameter bit lens matched the recorded motion.");
@@ -258,18 +304,14 @@ export function LearningWorkbench(props: {
   };
 
   const handleMergeParam = (): void => {
-    if (selCluster === undefined || selCluster.integrity === null || inferred === null) {
+    if (selCluster === undefined || inferred === null) {
       return;
     }
     const sample = selCluster.frames[0];
     if (sample === undefined) {
       return;
     }
-    const ckEnd = selCluster.frame_len - selCluster.integrity.target_span.start_from_head;
-    const payStart = Math.max(
-      arrLen(selCluster.static_prefix),
-      selCluster.integrity.input_span.start_from_head,
-    );
+    const { payStart, ckEnd } = resolveClusterBounds(selCluster);
     const scale = buildScaleSpec(
       scaleKind,
       inferred.min_val,
@@ -303,12 +345,25 @@ export function LearningWorkbench(props: {
     }
   };
 
-  const recentStart = Math.max(0, arrLen(props.liveFrames) - 8);
-  const recentRows = props.liveFrames.slice(-8).map((frame, offset) => ({
-    seq: recentStart + offset + 1,
-    byteLen: arrLen(frame),
-    hex: bytesToHex(new Uint8Array(frame)),
-  }));
+  const visibleLog = props.captureLog.filter((item) => {
+    if (logFilter === "action") {
+      return item.phase === "action";
+    }
+    if (logFilter === "quiet") {
+      return item.phase === "quiet";
+    }
+    return true;
+  });
+
+  const selClusterRows =
+    selCluster === undefined
+      ? []
+      : selCluster.frames.map((frame, offset) => ({
+          idx: offset + 1,
+          byteLen: arrLen(frame),
+          hex: bytesToHex(new Uint8Array(frame)),
+          bytes: frame,
+        }));
 
   return (
     <section className="panel-grid">
@@ -320,8 +375,8 @@ export function LearningWorkbench(props: {
               className={props.capturePhase === "quiet" ? "btn btn-accent" : "btn btn-secondary"}
               label={
                 props.capturePhase === "quiet"
-                  ? `Recording Quiet... (${arrLen(props.quietFrames)})`
-                  : `1. Record Quiet 3s (${arrLen(props.quietFrames)})`
+                  ? `Recording Quiet... (${arrLen(quietEntries)})`
+                  : `1. Record Quiet 3s (${arrLen(quietEntries)})`
               }
               title="Record idle traffic for 3 seconds to filter heartbeats"
               onClick={props.onStartQuiet}
@@ -330,17 +385,17 @@ export function LearningWorkbench(props: {
               className={props.capturePhase === "action" ? "btn btn-accent" : "btn btn-primary"}
               label={
                 props.capturePhase === "action"
-                  ? `Stop Action Capture (${arrLen(props.liveFrames)})`
-                  : `2. Record Knob / Switch (${arrLen(props.liveFrames)})`
+                  ? `Stop Action Capture (${arrLen(actionEntries)})`
+                  : `2. Record Knob / Switch (${arrLen(actionEntries)})`
               }
-              title="Start or stop capturing active MIDI frames"
+              title="Start or stop capturing active MIDI frames (idle locks log from overwriting)"
               onClick={props.onToggleAction}
             />
             <ActionBtn
               className="btn btn-primary"
               label="3. Analyze Captured"
               title="Cluster frames and solve checksum algebra"
-              onClick={(): void => runAnalysis(props.quietFrames, props.liveFrames)}
+              onClick={handleAnalyzeClick}
             />
             <ActionBtn
               className="btn btn-secondary"
@@ -361,22 +416,66 @@ export function LearningWorkbench(props: {
               title="Load built-in demo sweep capture"
               onClick={(): void => {
                 const demo = buildDemoCapture();
-                runAnalysis(demo.quiet, demo.active);
+                runAnalysis(demo.quiet, demo.active, "Loaded demo sweep.");
               }}
             />
           </div>
         </div>
         <p className="muted">
-          Status: {statusMsg} | Quiet patterns filtered: {bgCnt}
+          Status: {statusMsg} | Capture: <strong>{props.capturePhase}</strong> | Recorded:{" "}
+          {arrLen(props.captureLog)} frame(s) | Quiet patterns filtered: {bgCnt}
         </p>
 
-        {arrLen(recentRows) > 0 && (
-          <div className="hex-log top-gap">
-            {recentRows.map((row) => (
-              <div key={`frame-${row.seq}-${row.byteLen}`} className="hex-line">
-                #{row.seq} ({row.byteLen}B): {row.hex}
-              </div>
-            ))}
+        {arrLen(props.captureLog) > 0 && (
+          <div className="top-gap">
+            <div className="row-gap">
+              <SelectInput
+                currVal={logFilter}
+                opts={[
+                  { val: "all", label: `All Recorded (${arrLen(props.captureLog)})` },
+                  { val: "action", label: `Action Only (${arrLen(actionEntries)})` },
+                  { val: "quiet", label: `Quiet Only (${arrLen(quietEntries)})` },
+                ]}
+                onValChange={setLogFilter}
+              />
+              <ActionBtn
+                className="btn btn-secondary"
+                label="Export Log (.txt)"
+                title="Download full captured frame log with directions and hex"
+                onClick={(): void =>
+                  downloadTextFile("midi-capture-log.txt", formatCaptureText(visibleLog))
+                }
+              />
+              <ActionBtn
+                className="btn btn-secondary"
+                label="Export JSON"
+                title="Download structured JSON capture log"
+                onClick={(): void =>
+                  downloadTextFile("midi-capture-log.json", toJsonStr(visibleLog))
+                }
+              />
+            </div>
+            <div className="hex-log top-gap">
+              {visibleLog.map((entry) => (
+                <div key={`cap-${entry.seq}`} className="hex-row">
+                  <span className="hex-line">
+                    <span className={entry.phase === "action" ? "tag-action" : "tag-quiet"}>
+                      {entry.phase}
+                    </span>{" "}
+                    <span className={entry.dir === "Host -> Dev" ? "tag-h2d" : "tag-d2h"}>
+                      {entry.dir}
+                    </span>{" "}
+                    #{entry.seq} ({arrLen(entry.bytes)}B): {bytesToHex(new Uint8Array(entry.bytes))}
+                  </span>
+                  <ActionBtn
+                    className="btn btn-secondary btn-xs"
+                    label="Replay"
+                    title="Send this exact frame to the connected device"
+                    onClick={(): void => props.onReplayWire(new Uint8Array(entry.bytes))}
+                  />
+                </div>
+              ))}
+            </div>
           </div>
         )}
 
@@ -386,7 +485,7 @@ export function LearningWorkbench(props: {
               <ActionBtn
                 key={`${cluster.frame_len}-${bytesToHex(new Uint8Array(cluster.static_prefix))}`}
                 className={idx === selIdx ? "cluster-chip active" : "cluster-chip"}
-                label={`Cluster #${idx + 1}: ${cluster.frame_len}B x ${cluster.frame_cnt} | ${cluster.integrity === null ? "unsolved" : cluster.integrity.alg.kind}`}
+                label={`Cluster #${idx + 1}: ${cluster.frame_len}B x ${cluster.frame_cnt} | ${cluster.integrity === null ? "no-checksum / unsolved" : cluster.integrity.alg.kind}`}
                 title="Select frame cluster"
                 onClick={(): void => setSelIdx(idx)}
               />
@@ -396,7 +495,7 @@ export function LearningWorkbench(props: {
 
         {selCluster !== undefined && (
           <div className="heatmap-block">
-            <h3>Column Entropy & Avalanche Profile</h3>
+            <h3>Column Entropy &amp; Avalanche Profile</h3>
             <div className="heatmap-row">
               {selCluster.profiles.map((prof) => (
                 <div
@@ -410,6 +509,23 @@ export function LearningWorkbench(props: {
                 </div>
               ))}
             </div>
+
+            <div className="hex-log top-gap">
+              {selClusterRows.map((row) => (
+                <div key={`cl-${selIdx}-${row.idx}-${row.hex}`} className="hex-row">
+                  <span className="hex-line">
+                    Cluster Frame #{row.idx} ({row.byteLen}B): {row.hex}
+                  </span>
+                  <ActionBtn
+                    className="btn btn-secondary btn-xs"
+                    label="Replay"
+                    title="Send this cluster frame to verify device response"
+                    onClick={(): void => props.onReplayWire(new Uint8Array(row.bytes))}
+                  />
+                </div>
+              ))}
+            </div>
+
             <div className="row-gap top-gap">
               <SelectInput
                 currVal={inferMode}
@@ -433,11 +549,11 @@ export function LearningWorkbench(props: {
                   <ActionBtn
                     className="btn btn-secondary"
                     label={snapBaseFrame === null ? "Use Latest as Base Dump" : "Base Dump Set"}
-                    title="Pin the most recent captured frame as Base Dump"
+                    title="Pin the most recent recorded frame as Base Dump"
                     onClick={(): void => {
-                      const last = props.liveFrames[arrLen(props.liveFrames) - 1];
+                      const last = props.captureLog[arrLen(props.captureLog) - 1];
                       if (last !== undefined) {
-                        setSnapBaseFrame(last);
+                        setSnapBaseFrame(last.bytes);
                       }
                     }}
                   />
@@ -446,11 +562,11 @@ export function LearningWorkbench(props: {
                     label={
                       snapTweakFrame === null ? "Use Latest as Tweaked Dump" : "Tweaked Dump Set"
                     }
-                    title="Pin the most recent captured frame as Tweaked Dump"
+                    title="Pin the most recent recorded frame as Tweaked Dump"
                     onClick={(): void => {
-                      const last = props.liveFrames[arrLen(props.liveFrames) - 1];
+                      const last = props.captureLog[arrLen(props.captureLog) - 1];
                       if (last !== undefined) {
-                        setSnapTweakFrame(last);
+                        setSnapTweakFrame(last.bytes);
                       }
                     }}
                   />
@@ -459,7 +575,7 @@ export function LearningWorkbench(props: {
               <ActionBtn
                 className="btn btn-primary"
                 label="Solve Transform & BitLens"
-                title="Learn stream transform and parameter bit lens"
+                title="Learn stream transform and parameter bit lens (works with or without checksum)"
                 onClick={handleInfer}
               />
             </div>
