@@ -13,6 +13,7 @@ jobs:
   build:
     name: Build ${{ matrix.asset }}
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional }}
     strategy:
       fail-fast: false
       matrix:
@@ -21,14 +22,17 @@ jobs:
             asset: midi-adapter-windows-x64.zip
             bin: adapter_bridge.exe
             archive_kind: zip
+            optional: false
           - os: ubuntu-latest
             asset: midi-adapter-linux-x64.tar.gz
             bin: adapter_bridge
             archive_kind: tar
+            optional: false
           - os: macos-latest
             asset: midi-adapter-macos-arm64.tar.gz
             bin: adapter_bridge
             archive_kind: tar
+            optional: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -73,7 +77,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build.result == 'success' || needs.build.result == 'failure')
     needs: build
     runs-on: ubuntu-latest
     steps:
