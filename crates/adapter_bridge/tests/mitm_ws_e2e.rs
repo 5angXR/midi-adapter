@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use adapter_bridge::{
     BridgeCfg, BridgeError, ClientCmd, LoopbackMitmBackend, MidiPortBackend, PortConnectCfg,
-    ServerEvt, WasmiPluginHost, WireDir, decode_bin_ws_frame, pump_pcap_stream,
-    start_bridge_server, start_static_web_server,
+    ServerEvt, WasmiPluginHost, WireDir, decode_bin_ws_frame, find_usbpcap_in_dirs,
+    pump_pcap_stream, start_bridge_server, start_static_web_server,
 };
 use adapter_core::PluginHost;
 use futures_util::{SinkExt, StreamExt};
@@ -391,4 +391,19 @@ async fn static_web_server_serves_index_and_blocks_traversal() {
 
     let _ = sd_tx.send(true);
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn finds_usbpcap_dynamically_in_search_dirs() {
+    let base = std::env::temp_dir().join(format!("midi_adapter_usbpcap_{}", std::process::id()));
+    let empty_dir = base.join("empty");
+    let hit_dir = base.join("custom_drive").join("USBPcap");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    std::fs::create_dir_all(&hit_dir).unwrap();
+    let fake_bin = hit_dir.join("USBPcapCMD.exe");
+    std::fs::write(&fake_bin, b"stub").unwrap();
+
+    assert_eq!(find_usbpcap_in_dirs(std::slice::from_ref(&empty_dir)), None);
+    assert_eq!(find_usbpcap_in_dirs(&[empty_dir, hit_dir]), Some(fake_bin));
+    let _ = std::fs::remove_dir_all(&base);
 }

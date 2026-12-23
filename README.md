@@ -13,15 +13,15 @@ A cross-platform universal MIDI/SysEx **protocol learning** workbench, declarati
 
 ```text
 +-------------------------------------------------------------------------+
-|               Web Workbench (React 19 + TypeScript + Vite)              |
+|        Web Workbench PWA (React 19 + TypeScript + Web Worker Clock)     |
 |  [Protocol Learning]   |   [Adaptive Console]   |   [Routing Matrix]    |
 +--------------------+----------------------------------+-----------------+
-                     | Mode A: Pure Browser Direct      | Mode B: Local Bridge
+                     | Mode A: Pure Web (Default)       | Mode B: Optional Bridge
 +--------------------v--------------------+ +-----------v-----------------+
-|   adapter_wasm (wasm32-unknown-unknown) | | adapter_bridge (Native)     |
+|   adapter_wasm (wasm32-unknown-unknown) | | adapter_bridge (Optional)   |
 | WebMIDI ({ sysex: true }) | BLE-MIDI    | | Built-in static Web UI      |
 | Offline .pcap/.pcapng USB-MIDI import   | | midir HW / loopMIDI MITM    |
-| localStorage library & .midispec.toml   | | Live USBPcap stdin pipe     |
+| PWA offline cache + localStorage specs  | | Dynamic USBPcap live stream |
 +--------------------+--------------------+ +-----------+-----------------+
                      |                                  |
                      +----------------+-----------------+
@@ -32,72 +32,70 @@ A cross-platform universal MIDI/SysEx **protocol learning** workbench, declarati
 +-------------------------------------------------------------------------+
 ```
 
-- **Mode A (Pure Browser Direct)**: Zero backend installation. Loads `adapter_wasm.wasm` directly in Chrome/Edge to drive WebMIDI (`{ sysex: true }`) with selectable Device In/Out and Controller In ports, WebBluetooth (BLE-MIDI), and offline `.pcap` / `.pcapng` USB-MIDI learning.
-- **Mode B (All-in-One Local Bridge)**: `adapter_bridge` serves the built-in static Web Workbench on `127.0.0.1:5173`, enforces loopback-only Origin + constant-time token WebSocket auth on `127.0.0.1:17440`, connects directly to OS MIDI ports (or Windows `loopMIDI` port pairs / Unix virtual ports), and can stream live USB-MIDI packets straight from `USBPcapCMD` or `dumpcap`.
+## Quickstart: Mode A - Pure Web / PWA (Zero Install, No `.exe` Needed)
 
-## Windows Out-of-the-Box Quickstart
+For everyday use (applying learned `.midispec.toml` files to control hardware, Any-to-Any controller routing, BLE-MIDI, and offline Wireshark `.pcap`/`.pcapng` protocol learning), **you do not need `adapter_bridge.exe` or any local Rust/Node toolchain**:
 
-### 1. Build a Self-Contained Bundle
+1. **Auto-Deployed Web App (GitHub Pages)**: Push to `main` automatically runs [deploy-pages.yml](.github/workflows/deploy-pages.yml) and publishes the static Web Workbench (with `adapter_wasm.wasm` and offline Service Worker PWA support).
+2. Open the deployed URL in Chrome or Edge (or click **Install App** in the address bar to use it offline like a desktop app).
+3. Click **WebMIDI** or **BLE-MIDI**, select your Device In/Out and optional Controller In ports, and start controlling or learning immediately.
+4. **Save, Export, and Reuse `.midispec.toml`**:
+   - In **Protocol Learning**, capture a 3-second Quiet Baseline + knob sweep / switch toggle / snapshot pair, or drag in any offline Wireshark `.pcap` / `.pcapng` file.
+   - Click **Add Learned Param to Draft** repeatedly to accumulate multiple parameters into one device `.midispec.toml`.
+   - Click **Replay 50% Midpoint** to verify hardware response, then **Save to Library** (`localStorage`) or **Export .midispec.toml**.
+   - In **Console & Router**, import any `.midispec.toml`, control parameters, click **Sync Snapshot**, and configure Any-to-Any routing rules (driven by a Web Worker 4ms clock to resist background tab throttling).
 
-Run once on Windows (requires Rust toolchain + Node.js):
+## Quickstart: Mode B - Optional Native Bridge (`adapter_bridge`)
 
-```powershell
-.\scripts\build-release.ps1
-```
+You only need `adapter_bridge` when browser sandboxing cannot reach an OS-level resource:
+- **Live learning while a vendor app holds a Windows MIDI port** (MITM via `loopMIDI` or live `USBPcap` root-hub capture);
+- **Bridging to a local DAW** via virtual OS MIDI ports or running headless in the background.
 
-This creates `dist-bundle\` containing `adapter_bridge.exe` and `web\`. You can copy `dist-bundle\` anywhere and run it without Node.js or Vite.
+### Option 1: Download Prebuilt Release (Zero Local Build Tools)
 
-### 2. Launch the Local Workbench
+Tagging `v*` (or manually triggering [release.yml](.github/workflows/release.yml)) automatically builds self-contained bundles in GitHub Actions:
+- `midi-adapter-windows-x64.zip`
+- `midi-adapter-linux-x64.tar.gz`
+- `midi-adapter-macos-arm64.tar.gz`
 
-```powershell
-.\dist-bundle\adapter_bridge.exe
-```
-
-`adapter_bridge.exe` prints an auto-connect URL such as:
+Extract the archive and run `adapter_bridge.exe` (or `./adapter_bridge`). It serves the bundled Web UI locally and prints an auto-connect URL:
 
 ```text
-Open Web Workbench (auto-connect):
-  http://127.0.0.1:5173/?bridge=127.0.0.1:17440&token=...
+Open Web Workbench: http://127.0.0.1:5173/?bridge=127.0.0.1:17440&token=...
 ```
 
-Open that URL in Chrome or Edge. The browser connects to `adapter_bridge.exe` automatically, lists your Windows MIDI ports in the top bar, and lets you bind ports from dropdowns with one click.
+### Option 2: Useful `adapter_bridge` Commands
 
-### 3. Optional: Learn Protocols Live via USBPcap or loopMIDI
-
-- **List connected MIDI ports**:
+- **List connected OS MIDI ports**:
   ```powershell
-  .\dist-bundle\adapter_bridge.exe --list-ports
+  .\adapter_bridge.exe --list-ports
   ```
 - **Direct hardware binding on startup**:
   ```powershell
-  .\dist-bundle\adapter_bridge.exe --hw-in "MySynth" --hw-out "MySynth"
+  .\adapter_bridge.exe --hw-in "MySynth" --hw-out "MySynth"
   ```
-- **Windows `loopMIDI` MITM pair** (create two virtual ports in Tobias Erichsen's `loopMIDI`, e.g. `MA-ToApp` and `MA-FromApp`, point the vendor app at them, and bridge them to hardware):
+- **Windows `loopMIDI` MITM pair** (point the vendor app at two `loopMIDI` virtual ports and bridge them to hardware):
   ```powershell
-  .\dist-bundle\adapter_bridge.exe --hw-in "MySynth" --hw-out "MySynth" --host-in "MA-FromApp" --host-out "MA-ToApp"
+  .\adapter_bridge.exe --hw-in "MySynth" --hw-out "MySynth" --host-in "MA-FromApp" --host-out "MA-ToApp"
   ```
-- **Live USB-MIDI capture pipe from Wireshark / USBPcap** (streams directly into the Protocol Learning tab without saving a file):
+- **Live Windows `USBPcap` capture (dynamic auto-discovery, no hardcoded install path)**:
+  `adapter_bridge.exe` automatically searches `USBPCAP_CMD`, `PATH`, `%ProgramFiles%`, `%ProgramFiles(x86)%`, `%LOCALAPPDATA%`, and the Windows Registry (`HKLM\SOFTWARE\USBPcap`):
   ```powershell
-  & "C:\Program Files\USBPcap\USBPcapCMD.exe" -d \\.\USBPcap1 -o - | .\dist-bundle\adapter_bridge.exe --pcap-stdin
+  .\adapter_bridge.exe --usbpcap \\.\USBPcap1
   ```
-- **Offline `.pcap` / `.pcapng` import**: Open the **Protocol Learning** tab and drag/select any Wireshark capture file directly in the browser, or pass `--pcap-file capture.pcapng` to `adapter_bridge.exe`.
+- **Pipe any external capture tool over stdin (`USBPcapCMD` / `dumpcap`)**:
+  ```sh
+  dumpcap -i usbmon1 -w - | ./adapter_bridge --pcap-stdin
+  ```
+- **Linux / macOS virtual OS MIDI ports**:
+  ```sh
+  ./adapter_bridge --virtual-mitm midi_adapter
+  ```
 
-### 4. Save, Export, and Reuse Learned `.midispec.toml` Files
+### Option 3: Build a Local Bundle from Source
 
-1. In **Protocol Learning**, run the guided 3-second Quiet Baseline capture, then record a knob sweep, switch toggle, or snapshot pair.
-2. Click **Add Learned Param to Draft** for each parameter you want to accumulate into a single multi-parameter `.midispec.toml`.
-3. Click **Replay 50% Midpoint** to verify hardware response immediately.
-4. Click **Save to Library** (persisted in browser `localStorage`) or **Export .midispec.toml** to save the portable TOML file to disk.
-5. In **Console & Router**, import any `.midispec.toml`, control every learned parameter with auto-generated sliders/toggles, click **Sync Snapshot** to pull live device state, and add Any-to-Any routing rules between controllers and hardware.
-
-## Linux / macOS Out-of-the-Box Bundle
-
-```sh
-./scripts/build-release.sh
-./dist-bundle/adapter_bridge --virtual-mitm midi_adapter
-```
-
-On Linux and macOS, `--virtual-mitm <PREFIX>` creates virtual OS MIDI ports automatically via `midir::os::unix`.
+- **Windows**: `.\scripts\build-release.ps1` -> outputs `dist-bundle\`
+- **Linux / macOS**: `./scripts/build-release.sh` -> outputs `dist-bundle/`
 
 ## Workspace Layout
 
@@ -107,8 +105,8 @@ On Linux and macOS, `--virtual-mitm <PREFIX>` creates virtual OS MIDI ports auto
 | `crates/adapter_infer` | `#![no_std]` + `alloc` | 4-stage protocol learning engine: quiet-window heartbeat filter (including rolling 7-bit sequence counters) & frame clustering, Shannon entropy & avalanche profiler, `ModSum`/`BitXor` & exact GF(2) differential polynomial-GCD `PolyCrc` solver, guided switch toggle / 1..16-bit monotonic sweep / snapshot XOR diff solver, incremental multi-param `.midispec.toml` builder (`merge_learned_param`), and 50% midpoint replay |
 | `crates/adapter_router` | `#![no_std]` + `alloc` | `CoalescingScheduler` (latest-wins in-place slot overwrite + per-device `min_frame_interval_ms` pacing + urgent queue), normalized capability graph, Any-to-Any `RouteRule` add/remove propagation, and `Program Change` auto-resync triggering `request_frame` |
 | `crates/adapter_wasm` | `wasm32-unknown-unknown` | C-ABI JSON-RPC workbench exporting `wasm_prepare_in`, `wasm_exec_json`, `wasm_out_ptr`, and `wasm_prepare_plugin_out`, plus `JsBridgePluginHost` invoking JS-hosted `.wasm` plugins via `env.host_plugin_xform` |
-| `crates/adapter_bridge` | Native (`std` + `tokio`) | Built-in loopback static web server (`http_static`), `midir` cross-platform hardware & `loopMIDI` / Unix virtual MITM port manager, live `pcap`/`pcapng` stdin/file streamer (`pcap_pipe`), `WasmiPluginHost` sandboxed plugin runner, and loopback-only Origin+Token authenticated WebSocket server |
-| `web/` | React 19 + TS + Vite | Dual-view UI (**Protocol Learning** & **Console & Router**), WebMIDI multi-port dropdowns + Bridge MIDI port dropdowns, `localStorage` saved device library + `.midispec.toml` import/export, WebMIDI/BLE-MIDI/Bridge WS transports, and Vitest integration suite against compiled `adapter_wasm.wasm` |
+| `crates/adapter_bridge` | Native (`std` + `tokio`) | Built-in loopback static web server (`http_static`), `midir` cross-platform hardware & `loopMIDI` / Unix virtual MITM port manager, dynamic `USBPcapCMD` discovery & live `pcap`/`pcapng` streamer (`pcap_pipe`), `WasmiPluginHost` sandboxed plugin runner, and loopback-only Origin+Token authenticated WebSocket server |
+| `web/` | React 19 + TS + Vite PWA | Offline-capable PWA (**Protocol Learning** & **Console & Router**), Web Worker 4ms routing clock, WebMIDI multi-port dropdowns + Bridge MIDI port dropdowns, `localStorage` saved device library + `.midispec.toml` import/export, WebMIDI/BLE-MIDI/Bridge WS transports, and Vitest integration suite against compiled `adapter_wasm.wasm` |
 
 ## `adapter_bridge` CLI Reference
 
@@ -126,6 +124,7 @@ On Linux and macOS, `--virtual-mitm <PREFIX>` creates virtual OS MIDI ports auto
 | `--host-in <SUBSTR>` | none | Connect virtual/loopMIDI host input (for Windows MITM) |
 | `--host-out <SUBSTR>` | none | Connect virtual/loopMIDI host output (for Windows MITM) |
 | `--virtual-mitm <PREFIX>` | none | Create Unix virtual MIDI ports with prefix (Linux/macOS only) |
+| `--usbpcap <HUB>` | none | Auto-locate `USBPcapCMD` (env/PATH/Registry) and stream live capture |
 | `--pcap-stdin` | off | Stream live `pcap` / `pcapng` USB-MIDI traffic from `stdin` |
 | `--pcap-file <PATH>` | none | Replay a `.pcap` / `.pcapng` file into the live WebSocket stream |
 

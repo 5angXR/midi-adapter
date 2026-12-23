@@ -1,0 +1,18 @@
+{
+  "name": "midi_adapter Workbench",
+  "short_name": "midi_adapter",
+  "description": "Zero-install browser MIDI/SysEx protocol learning and device control workbench.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

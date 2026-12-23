@@ -28,6 +28,7 @@ import {
   readRef,
   readUrlParam,
   saveSpecToStorage,
+  startRoutingClock,
   writeRef,
 } from "./utils/platform";
 
@@ -127,7 +128,7 @@ export function App(): ReactElement {
 
   useEffect((): (() => void) => {
     let active = true;
-    void WasmClient.fromUrl("/adapter_wasm.wasm")
+    void WasmClient.fromUrl("./adapter_wasm.wasm")
       .then((client): void => {
         if (!active) {
           return;
@@ -171,8 +172,8 @@ export function App(): ReactElement {
     if (wasm === null) {
       return undefined;
     }
-    const timer = window.setInterval((): void => {
-      const resp = wasm.pollOutbound(Date.now());
+    return startRoutingClock(4, (nowMs): void => {
+      const resp = wasm.pollOutbound(nowMs);
       if (resp.status === "outbound") {
         setPendingCnt(resp.pending_cnt);
         for (const frame of resp.frames) {
@@ -181,8 +182,7 @@ export function App(): ReactElement {
           readRef(bleRef).send(rawBytes);
         }
       }
-    }, 4);
-    return (): void => window.clearInterval(timer);
+    });
   }, [wasm]);
 
   const applyWebMidiBind = useCallback(

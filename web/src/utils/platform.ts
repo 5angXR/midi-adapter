@@ -357,3 +357,44 @@ export function downloadTextFile(fileName: string, text: string): void {
   anchor.click();
   URL.revokeObjectURL(url);
 }
+
+export function startRoutingClock(intervalMs: number, onTick: (nowMs: number) => void): () => void {
+  if (typeof Worker !== "undefined" && typeof URL !== "undefined") {
+    try {
+      const src = `setInterval(() => postMessage(Date.now()), ${Math.max(1, Math.floor(intervalMs))});`;
+      const blob = new Blob([src], { type: "application/javascript" });
+      const workerUrl = URL.createObjectURL(blob);
+      const worker = new Worker(workerUrl);
+      // ast-grep-ignore: typescript-naming-event, typescript-naming-message
+      worker.onmessage = (evt: MessageEvent<number>): void => {
+        onTick(typeof evt.data === "number" ? evt.data : Date.now());
+      };
+      return (): void => {
+        worker.terminate();
+        URL.revokeObjectURL(workerUrl);
+      };
+    } catch {
+      // Fallback to window timer when Blob Workers are restricted.
+    }
+  }
+  const timer = window.setInterval((): void => {
+    onTick(Date.now());
+  }, intervalMs);
+  return (): void => window.clearInterval(timer);
+}
+
+export function registerOfflineSw(): void {
+  const meta = import.meta as unknown as { env?: { PROD?: boolean } };
+  if (meta.env?.PROD !== true) {
+    return;
+  }
+  // ast-grep-ignore: typescript-naming-context
+  if (typeof window === "undefined" || !window.isSecureContext) {
+    return;
+  }
+  if ("serviceWorker" in navigator) {
+    void navigator.serviceWorker.register("./sw.js").catch((err: unknown): void => {
+      console.error("Failed to register offline service worker:", err);
+    });
+  }
+}

@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use adapter_bridge::{
     BridgeCfg, MidiPortBackend, MidirBackend, PortConnectCfg, pump_pcap_stream,
-    start_bridge_server, start_static_web_server,
+    spawn_usbpcap_stream, start_bridge_server, start_static_web_server,
 };
 
 struct CliOpts {
@@ -23,6 +23,7 @@ struct CliOpts {
     virtual_mitm: Option<StrBuf>,
     pcap_stdin: bool,
     pcap_file: Option<PathBuf>,
+    usbpcap_dev: Option<StrBuf>,
 }
 
 #[tokio::main]
@@ -98,6 +99,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    if let Some(hub_dev) = opts.usbpcap_dev {
+        let (exe, _task) = spawn_usbpcap_stream(
+            &hub_dev,
+            Arc::clone(&backend_dyn),
+            handle.subscribe_shutdown(),
+        )?;
+        println!(
+            "Streaming live USBPcap capture from {} via {}",
+            hub_dev,
+            exe.display()
+        );
+    }
+
     tokio::signal::ctrl_c().await?;
     handle.shutdown();
     Ok(())
@@ -157,6 +171,7 @@ fn parse_cli_opts() -> Result<CliOpts, Box<dyn std::error::Error>> {
         virtual_mitm: None,
         pcap_stdin: false,
         pcap_file: None,
+        usbpcap_dev: None,
     };
 
     let mut args = env::args().skip(1);
@@ -185,6 +200,7 @@ fn parse_cli_opts() -> Result<CliOpts, Box<dyn std::error::Error>> {
             "--pcap-file" => {
                 opts.pcap_file = Some(PathBuf::from(next_val(&mut args, "--pcap-file")?))
             }
+            "--usbpcap" => opts.usbpcap_dev = Some(next_val(&mut args, "--usbpcap")?),
             other => return Err(format!("unknown flag: {other} (use --help)").into()),
         }
     }
@@ -237,6 +253,9 @@ fn print_help() {
     println!("  --virtual-mitm <PREFIX> Create Unix ALSA/CoreMIDI virtual MITM ports");
     println!("  --pcap-stdin            Stream live USBPcap/usbmon PCAP/PCAPNG from stdin");
     println!("  --pcap-file <PATH>      Ingest an offline PCAP/PCAPNG capture on startup");
+    println!(
+        "  --usbpcap <HUB>         Auto-locate USBPcapCMD and stream live capture (e.g. \\\\.\\USBPcap1)"
+    );
 }
 
 fn generate_ephemeral_token() -> StrBuf {
