@@ -126,4 +126,83 @@ fn wasm_workbench_executes_load_coalesce_and_poll() {
     let resp2 = wb.exec_json_str(&to_json_str(&merge2).unwrap());
     assert!(resp2.contains("amp.gain"));
     assert!(resp2.contains("amp.boost"));
+
+    // Verify LearnTransactions -> SynthesizeTxSpec -> PlanTransaction -> TxStart/TxStep/TxInbound.
+    let learn_req = serde_json::json!({
+        "op": "learn_transactions",
+        "frames": [
+            { "seq": 1, "ts_ms": 10, "dir": "host_to_dev", "bytes": [0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x11, 0x00, 0x00, 0x38, 0x00, 0x0E, 0x02, 0xF7] },
+            { "seq": 2, "ts_ms": 11, "dir": "dev_to_host", "bytes": [0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x12, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF7] }
+        ],
+        "annotations": {
+            "fields": [
+                { "start_col": 8, "end_col": 9, "role": "opcode", "label": "Op" },
+                { "start_col": 9, "end_col": 13, "role": "address", "label": "Addr" },
+                { "start_col": 13, "end_col": 17, "role": "payload", "label": "Data" }
+            ]
+        }
+    });
+    let learn_resp: JsonVal =
+        serde_json::from_str(&wb.exec_json_str(&to_json_str(&learn_req).unwrap())).unwrap();
+    assert_eq!(learn_resp["status"], "tx_learned");
+    let findings = learn_resp["findings"].clone();
+    assert_eq!(findings.as_array().unwrap().len(), 1);
+
+    let synth_req = serde_json::json!({
+        "op": "synthesize_tx_spec",
+        "existing_toml": null,
+        "dev_id": "ve-boot",
+        "dev_name": "VE Boot",
+        "tx_id": "fw_probe",
+        "tx_name": "Bootloader Probe",
+        "findings": findings
+    });
+    let synth_resp: JsonVal =
+        serde_json::from_str(&wb.exec_json_str(&to_json_str(&synth_req).unwrap())).unwrap();
+    assert_eq!(synth_resp["status"], "spec_exported");
+    let tx_toml = synth_resp["toml"].as_str().unwrap();
+
+    let plan_req = serde_json::json!({
+        "op": "plan_transaction",
+        "toml": tx_toml,
+        "tx_id": "fw_probe",
+        "payload": [],
+        "recorded_host_frames": [[0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x11, 0x00, 0x00, 0x38, 0x00, 0x0E, 0x02, 0xF7]]
+    });
+    let plan_resp: JsonVal =
+        serde_json::from_str(&wb.exec_json_str(&to_json_str(&plan_req).unwrap())).unwrap();
+    assert_eq!(plan_resp["status"], "tx_planned");
+    assert_eq!(plan_resp["diff"]["matched_cnt"], 1);
+    assert!(plan_resp["diff"]["first_mismatch_idx"].is_null());
+
+    let start_req = serde_json::json!({
+        "op": "tx_start",
+        "toml": tx_toml,
+        "tx_id": "fw_probe",
+        "payload": [],
+        "mode": "step",
+        "now_ms": 100
+    });
+    let start_resp: JsonVal =
+        serde_json::from_str(&wb.exec_json_str(&to_json_str(&start_req).unwrap())).unwrap();
+    assert_eq!(start_resp["status"], "tx_runner_evt");
+
+    let step_resp: JsonVal = serde_json::from_str(&wb.exec_json_str(
+        &to_json_str(&serde_json::json!({ "op": "tx_step", "now_ms": 100 })).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(step_resp["evt_kind"], "send_frame");
+
+    let ack_resp: JsonVal = serde_json::from_str(
+        &wb.exec_json_str(
+            &to_json_str(&serde_json::json!({
+                "op": "tx_inbound",
+                "bytes": [0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x12, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF7],
+                "now_ms": 105
+            }))
+            .unwrap(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(ack_resp["evt_kind"], "completed");
 }

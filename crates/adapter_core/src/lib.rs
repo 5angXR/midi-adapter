@@ -10,6 +10,7 @@ pub mod framing;
 pub mod lens;
 pub mod pcap;
 pub mod spec;
+pub mod transaction;
 pub mod transform;
 
 pub use algebra::{
@@ -28,6 +29,10 @@ pub use pcap::{
 };
 pub use spec::{
     ChunkingSpec, DevMeta, EnvelopeSpec, MidiSpec, ParamBinding, ParamSpec, SysExBinding,
+};
+pub use transaction::{
+    DryRunDiff, PlannedTxFrame, TransactionRunner, TransactionSpec, TxEvt, TxProgressSnap,
+    TxRunMode, TxRunnerState, TxStepSpec, plan_transaction, verify_dry_run,
 };
 pub use transform::{
     NoopPluginHost, PluginHost, StreamTransform, pack_chain, pack_group_split, pack_msb_block,

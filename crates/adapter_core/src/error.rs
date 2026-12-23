@@ -22,6 +22,8 @@ pub enum CoreError {
     UnknownEnvelope(StrBuf),
     #[error("unknown parameter: {0}")]
     UnknownParam(StrBuf),
+    #[error("unknown transaction: {0}")]
+    UnknownTransaction(StrBuf),
     #[error("plugin hook unavailable for plugin_id {plugin_id}")]
     PluginUnavailable { plugin_id: u16 },
     #[error("failed to parse midispec: {0}")]

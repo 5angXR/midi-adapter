@@ -3,6 +3,7 @@ pub mod http_static;
 pub mod mitm;
 pub mod pcap_pipe;
 pub mod protocol;
+pub mod recorder;
 pub mod wasm_host;
 pub mod ws_server;
 
@@ -17,5 +18,6 @@ pub use pcap_pipe::{
     start_usbpcap_capture,
 };
 pub use protocol::{ClientCmd, ServerEvt, WireDir, decode_bin_ws_frame, encode_bin_ws_frame};
+pub use recorder::{DEFAULT_RECORD_MAX_BYTES, RecordStats, record_tap_jsonl};
 pub use wasm_host::WasmiPluginHost;
 pub use ws_server::{BridgeCfg, BridgeHandle, start_bridge_server};

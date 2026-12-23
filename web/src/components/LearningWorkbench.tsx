@@ -19,6 +19,7 @@ import {
   errToText,
   isNumNaN,
   readFileAsBytes,
+  readFileAsText,
   toJsonStr,
 } from "../utils/platform";
 import { ActionBtn, FilePickBtn, SelectInput, TextInput } from "./FormPrimitives";
@@ -133,6 +134,7 @@ export function LearningWorkbench(props: {
   onStartQuiet: () => void;
   onToggleAction: () => void;
   onClearCapture: () => void;
+  onImportLog: (entries: readonly CapturedLogEntry[]) => void;
   onReplayWire: (bytes: Uint8Array) => void;
   onSaveSpec: (devId: string, toml: string) => void;
   onLoadSpecToConsole: (toml: string) => void;
@@ -141,6 +143,7 @@ export function LearningWorkbench(props: {
   const [bgCnt, setBgCnt] = useState<number>(0);
   const [selIdx, setSelIdx] = useState<number>(0);
   const [logFilter, setLogFilter] = useState<string>("all");
+  const [logPage, setLogPage] = useState<number>(0);
   const [inferred, setInferred] = useState<InferredParamDto | null>(null);
   const [snapLens, setSnapLens] = useState<BitLens | null>(null);
   const [snapBaseFrame, setSnapBaseFrame] = useState<readonly number[] | null>(null);
@@ -224,6 +227,14 @@ export function LearningWorkbench(props: {
       const bytes = await readFileAsBytes(file);
       const parsed = props.wasm.parsePcap(bytes);
       if (parsed.status === "pcap_parsed") {
+        const imported: CapturedLogEntry[] = parsed.evts.map((evt, idx) => ({
+          seq: idx + 1,
+          ts_ms: Math.floor(evt.ts_us / 1000),
+          dir: evt.dir === "host_to_dev" ? "Host -> Dev" : "Dev -> Host",
+          phase: "action",
+          bytes: evt.bytes,
+        }));
+        props.onImportLog(imported);
         const frames = parsed.evts.map((evt) => evt.bytes);
         runAnalysis(
           quietFrames,
@@ -235,6 +246,50 @@ export function LearningWorkbench(props: {
       }
     } catch (err) {
       setStatusMsg(`Import failed: ${errToText(err)}`);
+    }
+  };
+
+  const handleJsonlUpload = async (file: File): Promise<void> => {
+    try {
+      const text = await readFileAsText(file);
+      const lines = text
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line !== "");
+      const parsed: CapturedLogEntry[] = [];
+      let seq = 1;
+      for (const line of lines) {
+        const row = JSON.parse(line) as {
+          seq?: number;
+          ts_us?: number;
+          ts_ms?: number;
+          dir?: string;
+          bytes?: readonly number[];
+        };
+        if (Array.isArray(row.bytes)) {
+          parsed.push({
+            seq: typeof row.seq === "number" ? row.seq : seq,
+            ts_ms:
+              typeof row.ts_ms === "number"
+                ? row.ts_ms
+                : typeof row.ts_us === "number"
+                  ? Math.floor(row.ts_us / 1000)
+                  : 0,
+            dir:
+              row.dir === "host_to_dev" || row.dir === "Host -> Dev"
+                ? "Host -> Dev"
+                : "Dev -> Host",
+            phase: "action",
+            bytes: row.bytes,
+          });
+          seq += 1;
+        }
+      }
+      props.onImportLog(parsed);
+      setLogPage(0);
+      setStatusMsg(`Loaded ${arrLen(parsed)} frame(s) from ${file.name}.`);
+    } catch (err) {
+      setStatusMsg(`JSONL import failed: ${errToText(err)}`);
     }
   };
 
@@ -354,6 +409,10 @@ export function LearningWorkbench(props: {
     }
     return true;
   });
+  const pageSize = 100;
+  const totalPages = Math.max(1, Math.ceil(arrLen(visibleLog) / pageSize));
+  const safePage = Math.min(logPage, totalPages - 1);
+  const pageSlice = visibleLog.slice(safePage * pageSize, (safePage + 1) * pageSize);
 
   const selClusterRows =
     selCluster === undefined
@@ -410,6 +469,13 @@ export function LearningWorkbench(props: {
                 void handlePcapUpload(file);
               }}
             />
+            <FilePickBtn
+              accept=".jsonl,.json"
+              label="Import .jsonl"
+              onFile={(file): void => {
+                void handleJsonlUpload(file);
+              }}
+            />
             <ActionBtn
               className="btn btn-secondary"
               label="Load Demo Sweep"
@@ -454,9 +520,34 @@ export function LearningWorkbench(props: {
                   downloadTextFile("midi-capture-log.json", toJsonStr(visibleLog))
                 }
               />
+              {totalPages > 1 && (
+                <>
+                  <ActionBtn
+                    className="btn btn-secondary btn-xs"
+                    label="Prev Page"
+                    title="Previous 100 frames"
+                    onClick={(): void => setLogPage(Math.max(0, safePage - 1))}
+                  />
+                  <span className="muted">
+                    Page {safePage + 1}/{totalPages}
+                  </span>
+                  <ActionBtn
+                    className="btn btn-secondary btn-xs"
+                    label="Next Page"
+                    title="Next 100 frames"
+                    onClick={(): void => setLogPage(Math.min(totalPages - 1, safePage + 1))}
+                  />
+                  <ActionBtn
+                    className="btn btn-secondary btn-xs"
+                    label="Latest"
+                    title="Jump to latest page"
+                    onClick={(): void => setLogPage(totalPages - 1)}
+                  />
+                </>
+              )}
             </div>
             <div className="hex-log top-gap">
-              {visibleLog.map((entry) => (
+              {pageSlice.map((entry) => (
                 <div key={`cap-${entry.seq}`} className="hex-row">
                   <span className="hex-line">
                     <span className={entry.phase === "action" ? "tag-action" : "tag-quiet"}>

@@ -340,6 +340,7 @@ pub fn synthesize_midispec(args: SynthSpecArgs<'_>) -> Result<MidiSpec, InferErr
         session: None,
         envelopes,
         parameters,
+        transactions: Vec::new(),
     })
 }
 
@@ -399,6 +400,7 @@ pub fn merge_learned_param(
             session: None,
             envelopes: BTreeMap::new(),
             parameters: Vec::new(),
+            transactions: Vec::new(),
         },
     };
 

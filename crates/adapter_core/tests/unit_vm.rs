@@ -1,12 +1,14 @@
+use std::collections::BTreeMap;
 use std::string::String as StrBuf;
 
 use adapter_core::{
-    AutoAckSpec, BitLens, BitOrder, CoreError, Endian, EnumOpt, IntegrityAlgebra, IntegrityCodec,
-    LogicalFrame, MidiSpec, MidiStreamParser, NoopPluginHost, OnConnectStep, ParserCfg, PluginHost,
-    ScaleSpec, SessionFsm, SessionSpec, StreamTransform, StreamingPcapReader, UsbDir,
-    decode_integrity_bytes, encode_integrity_bytes, encode_logical_frame, eval_integrity,
-    parse_pcap_usb_midi, phys_to_raw, raw_to_phys, unpack_chain, unpack_group_split,
-    unpack_msb_block,
+    AutoAckSpec, BitLens, BitOrder, CoreError, DevMeta, Endian, EnumOpt, EnvelopeSpec, FrameSpan,
+    IntegrityAlgebra, IntegrityCodec, IntegrityDomain, IntegritySpec, LogicalFrame, MidiSpec,
+    MidiStreamParser, NoopPluginHost, OnConnectStep, ParserCfg, PluginHost, ScaleSpec, SessionFsm,
+    SessionSpec, StreamTransform, StreamingPcapReader, TransactionRunner, TransactionSpec, TxEvt,
+    TxRunMode, TxRunnerState, TxStepSpec, UsbDir, decode_integrity_bytes, encode_integrity_bytes,
+    encode_logical_frame, eval_integrity, parse_pcap_usb_midi, phys_to_raw, plan_transaction,
+    raw_to_phys, unpack_chain, unpack_group_split, unpack_msb_block, verify_dry_run,
 };
 
 struct XorPluginHost;
@@ -491,4 +493,166 @@ fn encode_logical_frame_roundtrips() {
         let parsed = parser.feed(&bytes);
         assert_eq!(parsed, vec![frame.clone()]);
     }
+}
+
+#[test]
+fn transaction_plan_dry_run_step_continuous_and_timeout_breaker() {
+    let mut envelopes = BTreeMap::new();
+    envelopes.insert(
+        StrBuf::from("fw_chunk"),
+        EnvelopeSpec {
+            prefix: StrBuf::from("F0 21 25 7F 56 45 01 2C 12"),
+            suffix: StrBuf::from("F7"),
+            request_frame: None,
+            payload_span: FrameSpan {
+                start_from_head: 9,
+                end_from_tail: 2,
+            },
+            integrity: Some(IntegritySpec {
+                domain: IntegrityDomain::Wire,
+                input_span: FrameSpan {
+                    start_from_head: 1,
+                    end_from_tail: 2,
+                },
+                target_span: FrameSpan {
+                    start_from_head: 17,
+                    end_from_tail: 1,
+                },
+                codec: IntegrityCodec::U7Be,
+                alg: IntegrityAlgebra::ModSum {
+                    modulus: 128,
+                    init: 0,
+                    twos_complement: true,
+                    out_mask: 0x7F,
+                },
+            }),
+            transforms: vec![StreamTransform::Identity],
+            chunking: None,
+        },
+    );
+    let spec = MidiSpec {
+        schema_version: 1,
+        dev: DevMeta {
+            id: StrBuf::from("ve-boot"),
+            name: StrBuf::from("VE Bootloader"),
+            identity_reply_mask: None,
+            min_frame_interval_ms: 8,
+        },
+        session: None,
+        envelopes,
+        parameters: Vec::new(),
+        transactions: vec![TransactionSpec {
+            id: StrBuf::from("fw_update"),
+            name: StrBuf::from("Firmware Update"),
+            steps: vec![
+                TxStepSpec::SendAndExpect {
+                    label: StrBuf::from("Query Bootloader"),
+                    send_hex: StrBuf::from("F0 21 25 7F 56 45 01 2C 11 00 00 38 00 0E 02 F7"),
+                    expect_mask: Some(StrBuf::from(
+                        "F0 21 25 7F 56 45 01 2C 12 00 00 38 00 ?? ?? ?? ?? F7",
+                    )),
+                    timeout_ms: 500,
+                    retries: 1,
+                },
+                TxStepSpec::ChunkedTransfer {
+                    label: StrBuf::from("Write Chunk"),
+                    envelope: StrBuf::from("fw_chunk"),
+                    header_template_unpacked: StrBuf::from("00 00 00 00"),
+                    chunk_size: 4,
+                    seq_lens: Some(BitLens {
+                        bit_offset: 0,
+                        bit_width: 7,
+                        signed: false,
+                        endian: Endian::Big,
+                    }),
+                    seq_start: 1,
+                    seq_mod: 128,
+                    addr_lens: Some(BitLens {
+                        bit_offset: 24,
+                        bit_width: 7,
+                        signed: false,
+                        endian: Endian::Big,
+                    }),
+                    addr_start: 0,
+                    addr_stride: 4,
+                    pad_byte: Some(0x00),
+                    ack_mask: Some(StrBuf::from("F0 21 25 7F 56 45 01 2C 13 $seq F7")),
+                    timeout_ms: 500,
+                    retries: 1,
+                },
+            ],
+        }],
+    };
+
+    // Roundtrip TOML serialization of MidiSpec with [[transactions]].
+    let toml_text = spec.to_toml().unwrap();
+    let reparsed = MidiSpec::from_toml(&toml_text).unwrap();
+    assert_eq!(reparsed.transactions.len(), 1);
+
+    let host = NoopPluginHost;
+    let payload = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66];
+    let planned = plan_transaction(&reparsed, "fw_update", &payload, &host).unwrap();
+    assert_eq!(planned.len(), 3);
+
+    // Dry-run exact byte-for-byte match check.
+    let recorded: Vec<Vec<u8>> = planned.iter().map(|f| f.send_bytes.clone()).collect();
+    let diff_ok = verify_dry_run(&planned, &recorded);
+    assert_eq!(diff_ok.matched_cnt, 3);
+    assert_eq!(diff_ok.first_mismatch_idx, None);
+
+    // Step mode: pauses after each ACK until advance_step() is explicitly called.
+    let mut step_runner =
+        TransactionRunner::new(StrBuf::from("fw_update"), planned.clone(), TxRunMode::Step);
+    assert!(matches!(
+        step_runner.advance_step(0),
+        TxEvt::SendFrame { idx: 0, .. }
+    ));
+    let hs_reply = [
+        0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x12, 0x00, 0x00, 0x38, 0x00, 0, 0, 0, 0,
+        0xF7,
+    ];
+    assert_eq!(
+        step_runner.on_inbound(&hs_reply, 10),
+        TxEvt::StepAcked { idx: 0 }
+    );
+    assert!(matches!(
+        step_runner.snapshot().status,
+        TxRunnerState::PausedReady { next_idx: 1 }
+    ));
+
+    // Continuous mode: auto-advances on ACK, enforces $seq match, and trips breaker on wrong seq.
+    let mut cont_runner = TransactionRunner::new(
+        StrBuf::from("fw_update"),
+        planned.clone(),
+        TxRunMode::Continuous,
+    );
+    assert!(matches!(
+        cont_runner.advance_step(0),
+        TxEvt::SendFrame { idx: 0, .. }
+    ));
+    assert!(matches!(
+        cont_runner.on_inbound(&hs_reply, 5),
+        TxEvt::SendFrame { idx: 1, .. }
+    ));
+    let bad_ack = [
+        0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x13, 99, 0xF7,
+    ];
+    assert!(matches!(
+        cont_runner.on_inbound(&bad_ack, 10),
+        TxEvt::Aborted { idx: 1, .. }
+    ));
+
+    // Timeout retries once, then trips circuit breaker.
+    let mut to_runner =
+        TransactionRunner::new(StrBuf::from("fw_update"), planned, TxRunMode::Continuous);
+    let _ = to_runner.advance_step(100);
+    assert_eq!(to_runner.poll_timeout(599), TxEvt::None);
+    assert!(matches!(
+        to_runner.poll_timeout(600),
+        TxEvt::SendFrame { idx: 0, .. }
+    ));
+    assert!(matches!(
+        to_runner.poll_timeout(1100),
+        TxEvt::Aborted { idx: 0, .. }
+    ));
 }

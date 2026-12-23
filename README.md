@@ -130,6 +130,8 @@ Open Web Workbench: http://127.0.0.1:5173/?bridge=127.0.0.1:17440&token=...
 | `--virtual-mitm <PREFIX>` | none | Create Unix virtual MIDI ports with prefix (Linux/macOS only) |
 | `--usbpcap-list` | - | Print detected `USBPcap` root-hub interfaces and exit |
 | `--usbpcap [TARGET]` | none | Auto-locate `USBPcapCMD` and stream all hubs (`auto`), a hub number (`1`), or full path |
+| `--record <PATH>` | none | Record all bidirectional MIDI/SysEx traffic to a bounded JSONL file |
+| `--record-max-mb <MB>` | `64` | Maximum size in MiB for `--record` capture output |
 | `--pcap-stdin` | off | Stream live `pcap` / `pcapng` USB-MIDI traffic from `stdin` |
 | `--pcap-file <PATH>` | none | Replay a `.pcap` / `.pcapng` file into the live WebSocket stream |
 

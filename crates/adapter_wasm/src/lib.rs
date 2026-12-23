@@ -5,15 +5,17 @@ use std::vec::Vec;
 
 use adapter_core::framing::format_hex_bytes;
 use adapter_core::{
-    CoreError, Endian, FrameSpan, IntegritySpec, MidiSpec, MidiStreamParser, ParamBinding,
-    ParserCfg, PluginHost, ScaleSpec, StreamTransform, UsbDir, parse_hex_bytes,
-    parse_pcap_usb_midi, raw_to_phys,
+    CoreError, DryRunDiff, Endian, FrameSpan, IntegritySpec, MidiSpec, MidiStreamParser,
+    ParamBinding, ParserCfg, PluginHost, ScaleSpec, StreamTransform, TransactionRunner, TxEvt,
+    TxProgressSnap, TxRunMode, UsbDir, parse_hex_bytes, parse_pcap_usb_midi, plan_transaction,
+    raw_to_phys, verify_dry_run,
 };
 use adapter_infer::{
-    ColProfile, ColRole, InferredParam, MergeParamArgs, SynthSpecArgs, TimestampedFrame,
-    build_midpoint_replay, cluster_active_frames, infer_monotonic_sweep, infer_snapshot_diff,
-    infer_switch_toggle, learn_quiet_mask, merge_learned_param, profile_cluster, solve_integrity,
-    synthesize_midispec,
+    ColProfile, ColRole, DirectedFrame, InferredParam, LearnerCtx, LearnerFinding, LearnerRegistry,
+    MergeParamArgs, SynthSpecArgs, TimestampedFrame, UserAnnotations, build_midpoint_replay,
+    cluster_active_frames, infer_monotonic_sweep, infer_snapshot_diff, infer_switch_toggle,
+    learn_quiet_mask, merge_learned_param, profile_cluster, solve_integrity, synthesize_midispec,
+    synthesize_tx_spec,
 };
 use adapter_router::{DevSnap, RouteRule, RouterEngine};
 use serde::{Deserialize, Serialize};
@@ -137,7 +139,62 @@ pub enum WasmReq {
     RequestSnapshot {
         dev_id: StrBuf,
     },
+    LearnTransactions {
+        frames: Vec<DirectedFrame>,
+        annotations: UserAnnotations,
+    },
+    SynthesizeTxSpec {
+        existing_toml: Option<StrBuf>,
+        dev_id: StrBuf,
+        dev_name: StrBuf,
+        tx_id: StrBuf,
+        tx_name: StrBuf,
+        findings: Vec<LearnerFinding>,
+    },
+    PlanTransaction {
+        toml: StrBuf,
+        tx_id: StrBuf,
+        payload: Vec<u8>,
+        recorded_host_frames: Vec<Vec<u8>>,
+    },
+    TxStart {
+        toml: StrBuf,
+        tx_id: StrBuf,
+        payload: Vec<u8>,
+        mode: TxRunMode,
+        now_ms: u64,
+    },
+    TxStep {
+        now_ms: u64,
+    },
+    TxInbound {
+        bytes: Vec<u8>,
+        now_ms: u64,
+    },
+    TxPollTimeout {
+        now_ms: u64,
+    },
+    TxAbort {
+        reason: StrBuf,
+    },
     GetState,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LearnerInfoDto {
+    pub id: StrBuf,
+    pub desc: StrBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlannedFrameDto {
+    pub idx: usize,
+    pub label: StrBuf,
+    pub send_hex: StrBuf,
+    pub send_bytes: Vec<u8>,
+    pub expect_mask: Option<StrBuf>,
+    pub timeout_ms: u64,
+    pub retries: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,6 +292,21 @@ pub enum WasmResp {
         replay_bytes: Vec<u8>,
         replay_hex: StrBuf,
     },
+    TxLearned {
+        learners: Vec<LearnerInfoDto>,
+        findings: Vec<LearnerFinding>,
+    },
+    TxPlanned {
+        frames: Vec<PlannedFrameDto>,
+        diff: Option<DryRunDiff>,
+    },
+    TxRunnerEvt {
+        snap: TxProgressSnap,
+        evt_kind: StrBuf,
+        send_bytes: Option<Vec<u8>>,
+        send_hex: StrBuf,
+        detail: StrBuf,
+    },
     Err {
         detail: StrBuf,
     },
@@ -244,6 +316,8 @@ pub enum WasmResp {
 pub struct WasmWorkbench {
     router: RouterEngine,
     parsers: BTreeMap<StrBuf, MidiStreamParser>,
+    registry: LearnerRegistry,
+    tx_runner: Option<TransactionRunner>,
 }
 
 impl WasmWorkbench {
@@ -252,6 +326,8 @@ impl WasmWorkbench {
         Self {
             router: RouterEngine::new(),
             parsers: BTreeMap::new(),
+            registry: LearnerRegistry::with_defaults(),
+            tx_runner: None,
         }
     }
 
@@ -391,8 +467,131 @@ impl WasmWorkbench {
                 self.state_resp()
             }
             WasmReq::RequestSnapshot { dev_id } => self.handle_request_snapshot(&dev_id),
+            WasmReq::LearnTransactions {
+                frames,
+                annotations,
+            } => {
+                let learners = self
+                    .registry
+                    .list_learners()
+                    .into_iter()
+                    .map(|(id, desc)| LearnerInfoDto { id, desc })
+                    .collect();
+                let findings = self.registry.run_all(&LearnerCtx {
+                    frames: &frames,
+                    annotations: &annotations,
+                });
+                WasmResp::TxLearned { learners, findings }
+            }
+            WasmReq::SynthesizeTxSpec {
+                existing_toml,
+                dev_id,
+                dev_name,
+                tx_id,
+                tx_name,
+                findings,
+            } => handle_synthesize_tx(
+                existing_toml.as_deref(),
+                &dev_id,
+                &dev_name,
+                &tx_id,
+                &tx_name,
+                &findings,
+            ),
+            WasmReq::PlanTransaction {
+                toml,
+                tx_id,
+                payload,
+                recorded_host_frames,
+            } => handle_plan_tx(&toml, &tx_id, &payload, &recorded_host_frames, &host),
+            WasmReq::TxStart {
+                toml,
+                tx_id,
+                payload,
+                mode,
+                now_ms,
+            } => self.handle_tx_start(&toml, &tx_id, &payload, mode, now_ms, &host),
+            WasmReq::TxStep { now_ms } => self.handle_tx_step(now_ms),
+            WasmReq::TxInbound { bytes, now_ms } => self.handle_tx_inbound(&bytes, now_ms),
+            WasmReq::TxPollTimeout { now_ms } => self.handle_tx_timeout(now_ms),
+            WasmReq::TxAbort { reason } => self.handle_tx_abort(&reason),
             WasmReq::GetState => self.state_resp(),
         }
+    }
+
+    fn handle_tx_start(
+        &mut self,
+        toml: &str,
+        tx_id: &str,
+        payload: &[u8],
+        mode: TxRunMode,
+        now_ms: u64,
+        host: &dyn PluginHost,
+    ) -> WasmResp {
+        let spec = match MidiSpec::from_toml(toml) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return WasmResp::Err {
+                    detail: format!("{err}"),
+                };
+            }
+        };
+        let planned = match plan_transaction(&spec, tx_id, payload, host) {
+            Ok(list) => list,
+            Err(err) => {
+                return WasmResp::Err {
+                    detail: format!("{err}"),
+                };
+            }
+        };
+        let mut runner = TransactionRunner::new(StrBuf::from(tx_id), planned, mode);
+        let evt = match mode {
+            TxRunMode::Continuous => runner.advance_step(now_ms),
+            TxRunMode::Step => TxEvt::None,
+        };
+        let resp = map_tx_evt(&runner, evt);
+        self.tx_runner = Some(runner);
+        resp
+    }
+
+    fn handle_tx_step(&mut self, now_ms: u64) -> WasmResp {
+        let Some(runner) = &mut self.tx_runner else {
+            return WasmResp::Err {
+                detail: StrBuf::from("no active transaction runner"),
+            };
+        };
+        let evt = runner.advance_step(now_ms);
+        map_tx_evt(runner, evt)
+    }
+
+    fn handle_tx_inbound(&mut self, bytes: &[u8], now_ms: u64) -> WasmResp {
+        let Some(runner) = &mut self.tx_runner else {
+            return WasmResp::Err {
+                detail: StrBuf::from("no active transaction runner"),
+            };
+        };
+        let evt = runner.on_inbound(bytes, now_ms);
+        map_tx_evt(runner, evt)
+    }
+
+    fn handle_tx_timeout(&mut self, now_ms: u64) -> WasmResp {
+        let Some(runner) = &mut self.tx_runner else {
+            return WasmResp::Err {
+                detail: StrBuf::from("no active transaction runner"),
+            };
+        };
+        let evt = runner.poll_timeout(now_ms);
+        map_tx_evt(runner, evt)
+    }
+
+    fn handle_tx_abort(&mut self, reason: &str) -> WasmResp {
+        let Some(runner) = &mut self.tx_runner else {
+            return WasmResp::Err {
+                detail: StrBuf::from("no active transaction runner"),
+            };
+        };
+        let evt = runner.abort(reason);
+        map_tx_evt(runner, evt)
     }
 
     fn handle_load_spec(&mut self, toml: &str) -> WasmResp {
@@ -861,6 +1060,132 @@ pub extern "C" fn wasm_exec_json() -> usize {
 #[unsafe(no_mangle)]
 pub extern "C" fn wasm_out_ptr() -> *const u8 {
     WASM_OUT_BUF.with(|cell| cell.borrow().as_ptr())
+}
+
+fn handle_synthesize_tx(
+    existing_toml: Option<&str>,
+    dev_id: &str,
+    dev_name: &str,
+    tx_id: &str,
+    tx_name: &str,
+    findings: &[LearnerFinding],
+) -> WasmResp {
+    let existing = match existing_toml {
+        Some(text) if !text.trim().is_empty() => match MidiSpec::from_toml(text) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                return WasmResp::Err {
+                    detail: format!("{err}"),
+                };
+            }
+        },
+        _ => None,
+    };
+    let spec = match synthesize_tx_spec(
+        existing.as_ref(),
+        dev_id,
+        dev_name,
+        tx_id,
+        tx_name,
+        findings,
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            return WasmResp::Err {
+                detail: format!("{err}"),
+            };
+        }
+    };
+    match spec.to_toml() {
+        Ok(toml) => WasmResp::SpecExported {
+            toml,
+            replay_bytes: Vec::new(),
+            replay_hex: StrBuf::new(),
+        },
+        Err(err) => WasmResp::Err {
+            detail: format!("{err}"),
+        },
+    }
+}
+
+fn handle_plan_tx(
+    toml: &str,
+    tx_id: &str,
+    payload: &[u8],
+    recorded_host_frames: &[Vec<u8>],
+    host: &dyn PluginHost,
+) -> WasmResp {
+    let spec = match MidiSpec::from_toml(toml) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return WasmResp::Err {
+                detail: format!("{err}"),
+            };
+        }
+    };
+    let planned = match plan_transaction(&spec, tx_id, payload, host) {
+        Ok(list) => list,
+        Err(err) => {
+            return WasmResp::Err {
+                detail: format!("{err}"),
+            };
+        }
+    };
+    let diff = if recorded_host_frames.is_empty() {
+        None
+    } else {
+        Some(verify_dry_run(&planned, recorded_host_frames))
+    };
+    let frames = planned
+        .into_iter()
+        .map(|item| PlannedFrameDto {
+            idx: item.idx,
+            label: item.label,
+            send_hex: format_hex_bytes(&item.send_bytes),
+            send_bytes: item.send_bytes,
+            expect_mask: item.expect_mask,
+            timeout_ms: item.timeout_ms,
+            retries: item.retries,
+        })
+        .collect();
+    WasmResp::TxPlanned { frames, diff }
+}
+
+fn map_tx_evt(runner: &TransactionRunner, evt: TxEvt) -> WasmResp {
+    let (evt_kind, send_bytes, detail) = match evt {
+        TxEvt::None => (StrBuf::from("none"), None, StrBuf::new()),
+        TxEvt::SendFrame { idx, bytes } => (
+            StrBuf::from("send_frame"),
+            Some(bytes),
+            format!("Dispatching frame #{idx}"),
+        ),
+        TxEvt::StepAcked { idx } => (
+            StrBuf::from("step_acked"),
+            None,
+            format!("Frame #{idx} acknowledged (paused in step mode)"),
+        ),
+        TxEvt::Completed => (
+            StrBuf::from("completed"),
+            None,
+            StrBuf::from("Transaction completed cleanly"),
+        ),
+        TxEvt::Aborted { idx, reason } => (
+            StrBuf::from("aborted"),
+            None,
+            format!("Circuit breaker tripped at frame #{idx}: {reason}"),
+        ),
+    };
+    let send_hex = send_bytes
+        .as_deref()
+        .map(format_hex_bytes)
+        .unwrap_or_default();
+    WasmResp::TxRunnerEvt {
+        snap: runner.snapshot(),
+        evt_kind,
+        send_bytes,
+        send_hex,
+        detail,
+    }
 }
 
 // SAFETY: Unique C-ABI export symbol allowing JS host plugin runner to stage output bytes.

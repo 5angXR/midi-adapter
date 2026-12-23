@@ -3,12 +3,15 @@ use std::string::String as StrBuf;
 use adapter_core::{
     BitLens, BitOrder, Endian, FrameSpan, IntegrityAlgebra, IntegrityCodec, IntegrityDomain,
     IntegritySpec, LogicalFrame, MidiSpec, NoopPluginHost, ParamBinding, ScaleSpec,
-    StreamTransform, encode_integrity_bytes, eval_integrity, pack_msb_block, write_bits,
+    StreamTransform, UsbDir, encode_integrity_bytes, eval_integrity, pack_msb_block,
+    plan_transaction, verify_dry_run, write_bits,
 };
 use adapter_infer::{
-    ColRole, InferredParam, MergeParamArgs, SynthSpecArgs, TimestampedFrame, build_midpoint_replay,
-    cluster_active_frames, infer_monotonic_sweep, infer_snapshot_diff, infer_switch_toggle,
-    learn_quiet_mask, merge_learned_param, profile_cluster, solve_integrity, synthesize_midispec,
+    ColRole, DirectedFrame, FieldAnnotation, FieldRole, InferredParam, LearnerCtx, LearnerFinding,
+    LearnerRegistry, MergeParamArgs, ProtocolLearner, SynthSpecArgs, TimestampedFrame,
+    UserAnnotations, build_midpoint_replay, cluster_active_frames, infer_monotonic_sweep,
+    infer_snapshot_diff, infer_switch_toggle, learn_quiet_mask, merge_learned_param,
+    profile_cluster, solve_integrity, synthesize_midispec, synthesize_tx_spec,
 };
 
 struct XorShift64 {
@@ -589,4 +592,181 @@ fn merge_learned_param_accumulates_multiple_params_and_snapshot() {
     .unwrap();
     let replay = build_midpoint_replay(&no_ck_spec, "vol", 0, 127).unwrap();
     assert_eq!(replay, vec![0xF0, 0x00, 0x21, 0x45, 0x10, 0x00, 63, 0xF7]);
+}
+
+struct CustomTagLearner;
+
+impl ProtocolLearner for CustomTagLearner {
+    fn id(&self) -> &str {
+        "custom_tag"
+    }
+
+    fn desc(&self) -> &str {
+        "Custom test learner verifying registry extensibility"
+    }
+
+    fn analyze(&self, ctx: &LearnerCtx<'_>) -> Vec<LearnerFinding> {
+        if ctx.frames.is_empty() {
+            return Vec::new();
+        }
+        vec![LearnerFinding {
+            learner_id: StrBuf::from(self.id()),
+            kind: StrBuf::from("custom_marker"),
+            title: StrBuf::from("Custom Marker"),
+            confidence: 1.0,
+            first_seq: 9999,
+            frame_cnt: 1,
+            steps: Vec::new(),
+            envelopes: std::collections::BTreeMap::new(),
+            summary: StrBuf::from("custom registered learner fired"),
+        }]
+    }
+}
+
+#[test]
+fn registry_learns_annotated_firmware_update_transaction_and_replays_exact_bytes() {
+    let mut frames = Vec::new();
+    let mut seq = 1u64;
+    let hs_req = vec![
+        0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x11, 0x00, 0x00, 0x38, 0x00, 0x0E, 0x02,
+        0xF7,
+    ];
+    let hs_rep = vec![
+        0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x12, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0xF7,
+    ];
+    frames.push(DirectedFrame {
+        seq,
+        ts_ms: 100,
+        dir: UsbDir::HostToDev,
+        bytes: hs_req.clone(),
+    });
+    seq += 1;
+    frames.push(DirectedFrame {
+        seq,
+        ts_ms: 101,
+        dir: UsbDir::DevToHost,
+        bytes: hs_rep,
+    });
+    seq += 1;
+
+    let firmware_bytes: Vec<u8> = (0u8..16).map(|i| (i * 5) & 0x7F).collect();
+    let mut recorded_host = vec![hs_req];
+    for (idx, chunk) in firmware_bytes.chunks(4).enumerate() {
+        let mut frame = vec![
+            0xF0,
+            0x21,
+            0x25,
+            0x7F,
+            0x56,
+            0x45,
+            0x01,
+            0x2C,
+            0x20,
+            idx as u8,
+            0x00,
+            (idx * 4) as u8,
+        ];
+        frame.extend_from_slice(chunk);
+        frame.push(0xF7);
+        recorded_host.push(frame.clone());
+        frames.push(DirectedFrame {
+            seq,
+            ts_ms: 200 + (idx as u64) * 10,
+            dir: UsbDir::HostToDev,
+            bytes: frame,
+        });
+        seq += 1;
+        frames.push(DirectedFrame {
+            seq,
+            ts_ms: 202 + (idx as u64) * 10,
+            dir: UsbDir::DevToHost,
+            bytes: vec![
+                0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x21, idx as u8, 0x00, 0xF7,
+            ],
+        });
+        seq += 1;
+    }
+
+    let fin_req = vec![
+        0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x2F, 0x01, 0xF7,
+    ];
+    recorded_host.push(fin_req.clone());
+    frames.push(DirectedFrame {
+        seq,
+        ts_ms: 300,
+        dir: UsbDir::HostToDev,
+        bytes: fin_req,
+    });
+
+    let ann = UserAnnotations {
+        fields: vec![
+            FieldAnnotation {
+                start_col: 1,
+                end_col: 8,
+                role: FieldRole::Header,
+                label: StrBuf::from("VE Header"),
+            },
+            FieldAnnotation {
+                start_col: 8,
+                end_col: 9,
+                role: FieldRole::Opcode,
+                label: StrBuf::from("Opcode"),
+            },
+            FieldAnnotation {
+                start_col: 9,
+                end_col: 10,
+                role: FieldRole::SeqCtr,
+                label: StrBuf::from("Chunk Seq"),
+            },
+            FieldAnnotation {
+                start_col: 10,
+                end_col: 12,
+                role: FieldRole::Address,
+                label: StrBuf::from("Offset"),
+            },
+            FieldAnnotation {
+                start_col: 12,
+                end_col: 16,
+                role: FieldRole::Payload,
+                label: StrBuf::from("Firmware Data"),
+            },
+        ],
+    };
+
+    let mut registry = LearnerRegistry::with_defaults();
+    registry.register(Box::new(CustomTagLearner));
+    assert_eq!(registry.list_learners().len(), 3);
+
+    let findings = registry.run_all(&LearnerCtx {
+        frames: &frames,
+        annotations: &ann,
+    });
+    assert!(findings.iter().any(|f| f.learner_id == "handshake_pair"));
+    assert!(findings.iter().any(|f| f.learner_id == "chunk_stream"));
+    assert!(findings.iter().any(|f| f.learner_id == "custom_tag"));
+
+    let tx_findings: Vec<LearnerFinding> = findings
+        .into_iter()
+        .filter(|f| !f.steps.is_empty())
+        .collect();
+    let spec = synthesize_tx_spec(
+        None,
+        "ve-fw",
+        "VE Firmware",
+        "fw_update",
+        "Firmware Update",
+        &tx_findings,
+    )
+    .unwrap();
+
+    let host = NoopPluginHost;
+    let planned = plan_transaction(&spec, "fw_update", &firmware_bytes, &host).unwrap();
+    let diff = verify_dry_run(&planned, &recorded_host);
+    assert_eq!(
+        diff.first_mismatch_idx, None,
+        "dry-run diff: {}",
+        diff.detail
+    );
+    assert_eq!(diff.matched_cnt, recorded_host.len());
 }

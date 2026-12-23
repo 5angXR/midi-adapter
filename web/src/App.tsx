@@ -5,6 +5,7 @@ import { ConsoleAndRouter } from "./components/ConsoleAndRouter";
 import { ActionBtn, SelectInput, TextInput } from "./components/FormPrimitives";
 import { GuidePanel } from "./components/GuidePanel";
 import { LearningWorkbench } from "./components/LearningWorkbench";
+import { TransactionWorkbench } from "./components/TransactionWorkbench";
 import { WasmClient } from "./engine/wasmClient";
 import { DEMO_AMP_SPEC_TOML, DEMO_PEDAL_SPEC_TOML } from "./presets/demoSpec";
 import { BleMidiTransport } from "./transport/bleMidi";
@@ -18,6 +19,8 @@ import type {
   MidiPortListDto,
   MidiSpec,
   RouteRule,
+  TxProgressSnap,
+  TxRunMode,
 } from "./types/protocol";
 import { getSpecDev } from "./types/protocol";
 import {
@@ -35,7 +38,7 @@ import {
 
 export function App(): ReactElement {
   const [wasm, setWasm] = useState<WasmClient | null>(null);
-  const [activeView, setActiveView] = useState<"learn" | "console" | "guide">("console");
+  const [activeView, setActiveView] = useState<"learn" | "tx" | "console" | "guide">("console");
   const [specs, setSpecs] = useState<readonly MidiSpec[]>([]);
   const [snaps, setSnaps] = useState<readonly DevSnap[]>([]);
   const [routes, setRoutes] = useState<readonly RouteRule[]>([]);
@@ -44,6 +47,8 @@ export function App(): ReactElement {
   const [tomlDraft, setTomlDraft] = useState<string>(DEMO_AMP_SPEC_TOML);
   const [captureLog, setCaptureLog] = useState<readonly CapturedLogEntry[]>([]);
   const [capturePhase, setCapturePhase] = useState<"idle" | "quiet" | "action">("idle");
+  const [txSnap, setTxSnap] = useState<TxProgressSnap | null>(null);
+  const [txStatusNote, setTxStatusNote] = useState<string>("");
   const [bridgeAddr, setBridgeAddr] = useState<string>(
     () => readUrlParam("bridge") || "127.0.0.1:17440",
   );
@@ -84,6 +89,31 @@ export function App(): ReactElement {
     writeRef(boundIdsRef, { devId: boundDevId, ctrlId: boundCtrlId });
   }, [boundDevId, boundCtrlId]);
 
+  const sendWireFrame = useCallback((bytes: Uint8Array): void => {
+    readRef(midiRef).send(bytes);
+    readRef(bleRef).send(bytes);
+    if (readRef(bridgeRef).isConnected()) {
+      readRef(bridgeRef).replayWire("HostToDev", bytes);
+    }
+  }, []);
+
+  const handleTxResp = useCallback(
+    (resp: ReturnType<WasmClient["txStep"]>): void => {
+      if (resp.status === "tx_runner_evt") {
+        setTxSnap(resp.snap);
+        if (resp.detail !== "") {
+          setTxStatusNote(resp.detail);
+        }
+        if (resp.send_bytes !== null) {
+          sendWireFrame(new Uint8Array(resp.send_bytes));
+        }
+      } else if (resp.status === "err") {
+        setTxStatusNote(`Runner error: ${resp.detail}`);
+      }
+    },
+    [sendWireFrame],
+  );
+
   const recordInboundBytes = useCallback(
     (bytes: Uint8Array, sourceDevId: string, dir: "Host -> Dev" | "Dev -> Host"): void => {
       const arr = Array.from(bytes);
@@ -98,21 +128,29 @@ export function App(): ReactElement {
           phase,
           bytes: arr,
         };
-        setCaptureLog((prev) => [...prev.slice(-1999), entry]);
+        setCaptureLog((prev) => [...prev.slice(-65535), entry]);
       }
       const client = readRef(wasmRef);
-      if (client !== null && sourceDevId !== "") {
-        const resp = client.feedInbound(sourceDevId, arr);
-        if (resp.status === "inbound") {
-          const st = client.getState();
-          if (st.status === "state") {
-            setSnaps(st.devs);
-            setPendingCnt(st.pending_cnt);
+      if (client !== null) {
+        if (dir === "Dev -> Host") {
+          const txResp = client.txInbound(arr, Date.now());
+          if (txResp.status === "tx_runner_evt" && txResp.evt_kind !== "none") {
+            handleTxResp(txResp);
+          }
+        }
+        if (sourceDevId !== "") {
+          const resp = client.feedInbound(sourceDevId, arr);
+          if (resp.status === "inbound") {
+            const st = client.getState();
+            if (st.status === "state") {
+              setSnaps(st.devs);
+              setPendingCnt(st.pending_cnt);
+            }
           }
         }
       }
     },
-    [],
+    [handleTxResp],
   );
 
   const connectBridge = useCallback(
@@ -194,8 +232,12 @@ export function App(): ReactElement {
           readRef(bleRef).send(rawBytes);
         }
       }
+      const toResp = wasm.txPollTimeout(nowMs);
+      if (toResp.status === "tx_runner_evt" && toResp.evt_kind !== "none") {
+        handleTxResp(toResp);
+      }
     });
-  }, [wasm]);
+  }, [wasm, handleTxResp]);
 
   const applyWebMidiBind = useCallback(
     (inId: string, outId: string, ctrlId: string): void => {
@@ -310,12 +352,30 @@ export function App(): ReactElement {
     }
   };
 
-  const sendWireFrame = (bytes: Uint8Array): void => {
-    readRef(midiRef).send(bytes);
-    readRef(bleRef).send(bytes);
-    if (connStatus === "connected") {
-      readRef(bridgeRef).replayWire("HostToDev", bytes);
+  const handleStartTx = (
+    toml: string,
+    txId: string,
+    payload: readonly number[],
+    mode: TxRunMode,
+  ): void => {
+    if (wasm === null) {
+      return;
     }
+    handleTxResp(wasm.txStart({ toml, txId, payload, mode, nowMs: Date.now() }));
+  };
+
+  const handleStepTx = (): void => {
+    if (wasm === null) {
+      return;
+    }
+    handleTxResp(wasm.txStep(Date.now()));
+  };
+
+  const handleAbortTx = (): void => {
+    if (wasm === null) {
+      return;
+    }
+    handleTxResp(wasm.txAbort("Aborted by user"));
   };
 
   const handleRequestSnapshot = (devId: string): void => {
@@ -362,6 +422,12 @@ export function App(): ReactElement {
             label="Protocol Learning"
             title="Switch to guided protocol learning view"
             onClick={(): void => setActiveView("learn")}
+          />
+          <ActionBtn
+            className={activeView === "tx" ? "btn btn-primary" : "btn btn-secondary"}
+            label="Transactions & FW"
+            title="Byte annotator, registered transaction/chunk learners, and safe Transaction Runner"
+            onClick={(): void => setActiveView("tx")}
           />
           <ActionBtn
             className={activeView === "guide" ? "btn btn-primary" : "btn btn-secondary"}
@@ -523,6 +589,17 @@ export function App(): ReactElement {
             onAddRoute={handleAddRoute}
             onRemoveRoute={handleRemoveRoute}
           />
+        ) : activeView === "tx" ? (
+          <TransactionWorkbench
+            wasm={wasm}
+            captureLog={captureLog}
+            txSnap={txSnap}
+            txStatusNote={txStatusNote}
+            onStartTx={handleStartTx}
+            onStepTx={handleStepTx}
+            onAbortTx={handleAbortTx}
+            onSaveSpec={(devId, toml): void => setSavedSpecs(saveSpecToStorage(devId, toml))}
+          />
         ) : activeView === "guide" ? (
           <GuidePanel
             onGoLearn={(): void => setActiveView("learn")}
@@ -540,6 +617,11 @@ export function App(): ReactElement {
             onClearCapture={(): void => {
               setCaptureLog([]);
               writeRef(seqRef, 0);
+              setCapturePhase("idle");
+            }}
+            onImportLog={(entries): void => {
+              setCaptureLog(entries.slice(-65536));
+              writeRef(seqRef, arrLen(entries));
               setCapturePhase("idle");
             }}
             onReplayWire={sendWireFrame}

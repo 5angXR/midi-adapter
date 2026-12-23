@@ -1,6 +1,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String as StrBuf;
 use alloc::vec::Vec;
+use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 
@@ -18,7 +19,8 @@ const PCAPNG_SPB: u32 = 0x0000_0003;
 const PCAPNG_EPB: u32 = 0x0000_0006;
 
 /// Direction of a captured USB-MIDI packet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UsbDir {
     HostToDev,
     DevToHost,

@@ -1,11 +1,15 @@
 import type {
+  DirectedFrameDto,
   Endian,
   FrameSpan,
   InferredParamDto,
   IntegritySpec,
+  LearnerFindingDto,
   QuietFrameDto,
   ScaleSpec,
   StreamTransform,
+  TxRunMode,
+  UserAnnotations,
   WasmResp,
 } from "../types/protocol";
 import {
@@ -276,6 +280,84 @@ export class WasmClient {
       inferred: args.inferred,
       is_snapshot: args.isSnapshot,
     });
+  }
+
+  public learnTransactions(
+    frames: readonly DirectedFrameDto[],
+    annotations: UserAnnotations,
+  ): WasmResp {
+    return this.execRaw({
+      op: "learn_transactions",
+      frames,
+      annotations,
+    });
+  }
+
+  public synthesizeTxSpec(args: {
+    existingToml: string | null;
+    devId: string;
+    devName: string;
+    txId: string;
+    txName: string;
+    findings: readonly LearnerFindingDto[];
+  }): WasmResp {
+    return this.execRaw({
+      op: "synthesize_tx_spec",
+      existing_toml: args.existingToml,
+      dev_id: args.devId,
+      dev_name: args.devName,
+      tx_id: args.txId,
+      tx_name: args.txName,
+      findings: args.findings,
+    });
+  }
+
+  public planTransaction(args: {
+    toml: string;
+    txId: string;
+    payload: readonly number[];
+    recordedHostFrames: readonly (readonly number[])[];
+  }): WasmResp {
+    return this.execRaw({
+      op: "plan_transaction",
+      toml: args.toml,
+      tx_id: args.txId,
+      payload: args.payload,
+      recorded_host_frames: args.recordedHostFrames,
+    });
+  }
+
+  public txStart(args: {
+    toml: string;
+    txId: string;
+    payload: readonly number[];
+    mode: TxRunMode;
+    nowMs: number;
+  }): WasmResp {
+    return this.execRaw({
+      op: "tx_start",
+      toml: args.toml,
+      tx_id: args.txId,
+      payload: args.payload,
+      mode: args.mode,
+      now_ms: args.nowMs,
+    });
+  }
+
+  public txStep(nowMs: number): WasmResp {
+    return this.execRaw({ op: "tx_step", now_ms: nowMs });
+  }
+
+  public txInbound(bytes: readonly number[], nowMs: number): WasmResp {
+    return this.execRaw({ op: "tx_inbound", bytes, now_ms: nowMs });
+  }
+
+  public txPollTimeout(nowMs: number): WasmResp {
+    return this.execRaw({ op: "tx_poll_timeout", now_ms: nowMs });
+  }
+
+  public txAbort(reason: string): WasmResp {
+    return this.execRaw({ op: "tx_abort", reason });
   }
 
   public getState(): WasmResp {

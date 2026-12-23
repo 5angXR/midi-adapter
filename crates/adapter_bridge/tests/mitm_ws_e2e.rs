@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use adapter_bridge::{
     BridgeCfg, BridgeError, ClientCmd, LoopbackMitmBackend, MidiPortBackend, PortConnectCfg,
-    ServerEvt, UsbpcapIf, WasmiPluginHost, WireDir, build_usbpcap_args, decode_bin_ws_frame,
-    find_usbpcap_in_dirs, normalize_usbpcap_target, parse_usbpcap_interfaces, pump_pcap_stream,
-    start_bridge_server, start_static_web_server,
+    ServerEvt, TapEvt, UsbpcapIf, WasmiPluginHost, WireDir, build_usbpcap_args,
+    decode_bin_ws_frame, find_usbpcap_in_dirs, normalize_usbpcap_target, parse_usbpcap_interfaces,
+    pump_pcap_stream, record_tap_jsonl, start_bridge_server, start_static_web_server,
 };
 use adapter_core::PluginHost;
 use futures_util::{SinkExt, StreamExt};
@@ -435,4 +435,49 @@ interface {value=\\\\.\\USBPcap2}{display=USBPcap2}\n";
     );
     assert!(parse_usbpcap_interfaces("").is_empty());
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn bounded_jsonl_recorder_captures_and_enforces_size_cap() {
+    let backend = Arc::new(LoopbackMitmBackend::new());
+    let backend_dyn: Arc<dyn MidiPortBackend> = backend.clone();
+    let rec_path =
+        std::env::temp_dir().join(format!("midi_adapter_rec_{}.jsonl", std::process::id()));
+    let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+
+    // Cap at 220 bytes so only 1-2 lines fit before clean truncation.
+    let task = tokio::spawn(record_tap_jsonl(
+        rec_path.clone(),
+        220,
+        Arc::clone(&backend_dyn),
+        sd_rx,
+    ));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    for idx in 0..5u8 {
+        backend.emit_tap(TapEvt {
+            dir: if idx % 2 == 0 {
+                WireDir::HostToDev
+            } else {
+                WireDir::DevToHost
+            },
+            cable: 0,
+            ts_us: u64::from(idx) * 1000,
+            bytes: vec![0xF0, 0x21, 0x25, 0x7F, idx, 0xF7],
+        });
+    }
+    let stats = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let _ = sd_tx.send(true);
+    assert!(stats.cap_reached);
+    assert!(stats.frames_written >= 1 && stats.frames_written < 5);
+    assert!(stats.bytes_written <= 220);
+
+    let raw_rec = std::fs::read(&rec_path).unwrap();
+    let text = StrBuf::from_utf8_lossy(&raw_rec);
+    assert!(text.contains("F0 21 25 7F 00 F7"));
+    let _ = std::fs::remove_file(&rec_path);
 }

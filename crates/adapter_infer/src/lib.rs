@@ -8,6 +8,7 @@ pub mod baseline;
 pub mod causal;
 pub mod error;
 pub mod profile;
+pub mod registry;
 pub mod solver;
 
 pub use baseline::{
@@ -19,4 +20,9 @@ pub use causal::{
 };
 pub use error::InferError;
 pub use profile::{ColProfile, ColRole, profile_cluster};
+pub use registry::{
+    ChunkStreamLearner, DirectedFrame, FieldAnnotation, FieldRole, HandshakePairLearner,
+    LearnerCtx, LearnerFinding, LearnerRegistry, ProtocolLearner, UserAnnotations,
+    synthesize_tx_spec,
+};
 pub use solver::{SolvedIntegrity, solve_integrity};

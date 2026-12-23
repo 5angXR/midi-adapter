@@ -89,8 +89,12 @@
 
    # 推荐: 自动监听所有 USB 根集线器 (无需手动填 \\.\USBPcap1, 也支持 --usbpcap 1)
    .\adapter_bridge.exe --usbpcap auto
+
+   # 大固件升级建议同时落盘录成 JSONL (默认上限 64MB, 覆盖常规嵌入式固件全流程)
+   .\adapter_bridge.exe --usbpcap auto --record fw-update.jsonl --record-max-mb 64
    ```
    - `adapter_bridge.exe` 会自动定位 `USBPcapCMD.exe` (支持 `USBPCAP_CMD`, `PATH`, `%ProgramFiles%`, 注册表) 并自动附加 `-A` 参数直连二进制流, 彻底绕开 PowerShell 5.1 管道编码问题.
+   - 录完的 `fw-update.jsonl` 可在 **Protocol Learning** 页点 **Import .jsonl** 导入, 随后切到 **Transactions & FW** 页标注字段 (`Opcode` / `Address` / `SeqCtr` / `Payload`), 运行注册式学习器生成 `[[transactions]]` 规格并用 Dry-Run 字节核对 / 单步执行 / 带超时熔断的连续执行安全回放.
 4. 终端会打印一条自动连接链接:
    ```text
    Open Web Workbench: http://127.0.0.1:5173/?bridge=127.0.0.1:17440&token=...

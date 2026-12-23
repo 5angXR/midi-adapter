@@ -12,6 +12,7 @@ use crate::algebra::{
 use crate::error::CoreError;
 use crate::framing::{LogicalFrame, SessionSpec, parse_hex_bytes};
 use crate::lens::{BitLens, ScaleSpec, read_bits, write_bits};
+use crate::transaction::TransactionSpec;
 use crate::transform::{PluginHost, StreamTransform, pack_chain, unpack_chain};
 
 /// Top-level declarative device protocol specification (`.midispec.toml`).
@@ -22,7 +23,10 @@ pub struct MidiSpec {
     pub dev: DevMeta,
     pub session: Option<SessionSpec>,
     pub envelopes: BTreeMap<StrBuf, EnvelopeSpec>,
+    #[serde(default)]
     pub parameters: Vec<ParamSpec>,
+    #[serde(default)]
+    pub transactions: Vec<TransactionSpec>,
 }
 
 /// Device metadata section.

@@ -65,6 +65,10 @@ export class BridgeWsClient {
     this.sock = sock;
   }
 
+  public isConnected(): boolean {
+    return this.sock !== null && this.sock.readyState === WebSocket.OPEN;
+  }
+
   public sendCmd(cmd: Record<string, unknown>): void {
     if (this.sock === null || this.sock.readyState !== WebSocket.OPEN) {
       return;

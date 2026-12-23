@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use adapter_bridge::{
-    BridgeCfg, MidiPortBackend, MidirBackend, PortConnectCfg, list_usbpcap_interfaces,
-    pump_pcap_stream, start_bridge_server, start_static_web_server, start_usbpcap_capture,
+    BridgeCfg, DEFAULT_RECORD_MAX_BYTES, MidiPortBackend, MidirBackend, PortConnectCfg,
+    list_usbpcap_interfaces, pump_pcap_stream, record_tap_jsonl, start_bridge_server,
+    start_static_web_server, start_usbpcap_capture,
 };
 
 struct CliOpts {
@@ -25,6 +26,8 @@ struct CliOpts {
     pcap_stdin: bool,
     pcap_file: Option<PathBuf>,
     usbpcap_dev: Option<StrBuf>,
+    record_path: Option<PathBuf>,
+    record_max_mb: u64,
 }
 
 #[tokio::main]
@@ -99,6 +102,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     print_ports(&backend.list_ports());
 
+    let record_task = if let Some(rec_path) = opts.record_path.clone() {
+        let max_bytes = opts.record_max_mb.saturating_mul(1024 * 1024).max(1024);
+        println!(
+            "Recording MIDI/SysEx traffic to {} (cap {} MB)",
+            rec_path.display(),
+            opts.record_max_mb
+        );
+        Some(tokio::spawn(record_tap_jsonl(
+            rec_path,
+            max_bytes,
+            Arc::clone(&backend_dyn),
+            handle.subscribe_shutdown(),
+        )))
+    } else {
+        None
+    };
+
     if let Some(pcap_path) = opts.pcap_file {
         let file = tokio::fs::File::open(&pcap_path).await?;
         let cnt =
@@ -130,6 +150,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tokio::signal::ctrl_c().await?;
     handle.shutdown();
+    if let Some(task) = record_task
+        && let Ok(Ok(stats)) = task.await
+    {
+        println!(
+            "Recorder saved {} frame(s) ({} bytes, cap_reached={})",
+            stats.frames_written, stats.bytes_written, stats.cap_reached
+        );
+    }
     Ok(())
 }
 
@@ -189,6 +217,8 @@ fn parse_cli_opts() -> Result<CliOpts, Box<dyn std::error::Error>> {
         pcap_stdin: false,
         pcap_file: None,
         usbpcap_dev: None,
+        record_path: None,
+        record_max_mb: DEFAULT_RECORD_MAX_BYTES / (1024 * 1024),
     };
 
     let mut args = env::args().skip(1).peekable();
@@ -217,6 +247,10 @@ fn parse_cli_opts() -> Result<CliOpts, Box<dyn std::error::Error>> {
             "--virtual-mitm" => opts.virtual_mitm = Some(next_val(&mut args, "--virtual-mitm")?),
             "--pcap-file" => {
                 opts.pcap_file = Some(PathBuf::from(next_val(&mut args, "--pcap-file")?))
+            }
+            "--record" => opts.record_path = Some(PathBuf::from(next_val(&mut args, "--record")?)),
+            "--record-max-mb" => {
+                opts.record_max_mb = next_val(&mut args, "--record-max-mb")?.parse()?
             }
             "--usbpcap" => {
                 let next_is_val = args.peek().is_some_and(|cand| !cand.starts_with('-'));
@@ -283,6 +317,8 @@ fn print_help() {
     println!(
         "  --usbpcap [TARGET]      Auto-capture all USBPcap hubs (`auto`, `1`, or `\\\\.\\USBPcap1`)"
     );
+    println!("  --record <PATH>         Save all bidirectional MIDI/SysEx frames to JSONL file");
+    println!("  --record-max-mb <MB>    Max capture file size in MiB (default 64)");
 }
 
 fn generate_ephemeral_token() -> StrBuf {

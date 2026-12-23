@@ -332,4 +332,82 @@ write_lens = { bit_offset = 8, bit_width = 8, signed = false, endian = "Little" 
       expect(arrLen(removed.routes)).toBe(0);
     }
   });
+
+  it("learns annotated firmware transactions, verifies dry-run diff, and executes step runner", async () => {
+    const wasm = await loadRealWasm();
+    const hsReq = [
+      0xf0, 0x21, 0x25, 0x7f, 0x56, 0x45, 0x01, 0x2c, 0x11, 0x00, 0x00, 0x38, 0x00, 0x0e, 0x02,
+      0xf7,
+    ];
+    const hsRep = [
+      0xf0, 0x21, 0x25, 0x7f, 0x56, 0x45, 0x01, 0x2c, 0x12, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0xf7,
+    ];
+    const learned = wasm.learnTransactions(
+      [
+        { seq: 1, ts_ms: 10, dir: "host_to_dev", bytes: hsReq },
+        { seq: 2, ts_ms: 11, dir: "dev_to_host", bytes: hsRep },
+      ],
+      {
+        fields: [
+          { start_col: 8, end_col: 9, role: "opcode", label: "Opcode" },
+          { start_col: 9, end_col: 13, role: "address", label: "Address" },
+          { start_col: 13, end_col: 17, role: "payload", label: "Data" },
+        ],
+      },
+    );
+    expect(learned.status).toBe("tx_learned");
+    if (learned.status !== "tx_learned") {
+      return;
+    }
+    expect(arrLen(learned.learners)).toBeGreaterThanOrEqual(2);
+    expect(arrLen(learned.findings)).toBe(1);
+
+    const synth = wasm.synthesizeTxSpec({
+      existingToml: null,
+      devId: "ve-boot",
+      devName: "VE Boot",
+      txId: "fw_probe",
+      txName: "Boot Probe",
+      findings: learned.findings,
+    });
+    expect(synth.status).toBe("spec_exported");
+    if (synth.status !== "spec_exported") {
+      return;
+    }
+
+    const planned = wasm.planTransaction({
+      toml: synth.toml,
+      txId: "fw_probe",
+      payload: [],
+      recordedHostFrames: [hsReq],
+    });
+    expect(planned.status).toBe("tx_planned");
+    if (planned.status === "tx_planned") {
+      expect(planned.diff?.matched_cnt).toBe(1);
+      expect(planned.diff?.first_mismatch_idx).toBeNull();
+    }
+
+    const started = wasm.txStart({
+      toml: synth.toml,
+      txId: "fw_probe",
+      payload: [],
+      mode: "step",
+      nowMs: 100,
+    });
+    expect(started.status).toBe("tx_runner_evt");
+
+    const sent = wasm.txStep(100);
+    expect(sent.status).toBe("tx_runner_evt");
+    if (sent.status === "tx_runner_evt") {
+      expect(sent.evt_kind).toBe("send_frame");
+      expect(sent.send_bytes).toEqual(hsReq);
+    }
+
+    const done = wasm.txInbound(hsRep, 105);
+    expect(done.status).toBe("tx_runner_evt");
+    if (done.status === "tx_runner_evt") {
+      expect(done.evt_kind).toBe("completed");
+    }
+  });
 });

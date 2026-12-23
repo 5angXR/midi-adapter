@@ -129,7 +129,7 @@ impl HexMask {
             let parsed = match tok {
                 "??" => MaskToken::Wildcard,
                 "$seq_u7" => MaskToken::SeqU7,
-                "$chunk_seq" => MaskToken::ChunkSeq,
+                "$seq" | "$chunk_seq" => MaskToken::ChunkSeq,
                 hex => {
                     if hex.len() != 2 {
                         return Err(CoreError::MalformedPayload);

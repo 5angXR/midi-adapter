@@ -214,6 +214,80 @@ export interface CapturedLogEntry {
   bytes: readonly number[];
 }
 
+export type FieldRole =
+  "header" | "opcode" | "address" | "seq_ctr" | "len" | "payload" | "checksum" | "ignore";
+
+export interface FieldAnnotation {
+  start_col: number;
+  end_col: number;
+  role: FieldRole;
+  label: string;
+}
+
+export interface UserAnnotations {
+  fields: readonly FieldAnnotation[];
+}
+
+export interface DirectedFrameDto {
+  seq: number;
+  ts_ms: number;
+  dir: "host_to_dev" | "dev_to_host";
+  bytes: readonly number[];
+}
+
+export interface LearnerInfoDto {
+  id: string;
+  desc: string;
+}
+
+export interface LearnerFindingDto {
+  learner_id: string;
+  kind: string;
+  title: string;
+  confidence: number;
+  first_seq: number;
+  frame_cnt: number;
+  steps: readonly Record<string, unknown>[];
+  envelopes: Record<string, EnvelopeSpec>;
+  summary: string;
+}
+
+export interface PlannedFrameDto {
+  idx: number;
+  label: string;
+  send_hex: string;
+  send_bytes: readonly number[];
+  expect_mask: string | null;
+  timeout_ms: number;
+  retries: number;
+}
+
+export interface DryRunDiffDto {
+  planned_cnt: number;
+  recorded_cnt: number;
+  matched_cnt: number;
+  first_mismatch_idx: number | null;
+  detail: string;
+}
+
+export type TxRunMode = "step" | "continuous";
+
+export type TxRunnerState =
+  | { state: "idle" }
+  | { state: "waiting_ack"; frame_idx: number; sent_at_ms: number; attempts: number }
+  | { state: "paused_ready"; next_idx: number }
+  | { state: "completed" }
+  | { state: "aborted"; reason: string; failed_idx: number };
+
+export interface TxProgressSnap {
+  tx_id: string;
+  mode: TxRunMode;
+  total_frames: number;
+  completed_frames: number;
+  curr_label: string;
+  status: TxRunnerState;
+}
+
 export type WasmResp =
   | {
       status: "spec_loaded";
@@ -257,6 +331,24 @@ export type WasmResp =
       toml: string;
       replay_bytes: readonly number[];
       replay_hex: string;
+    }
+  | {
+      status: "tx_learned";
+      learners: readonly LearnerInfoDto[];
+      findings: readonly LearnerFindingDto[];
+    }
+  | {
+      status: "tx_planned";
+      frames: readonly PlannedFrameDto[];
+      diff: DryRunDiffDto | null;
+    }
+  | {
+      status: "tx_runner_evt";
+      snap: TxProgressSnap;
+      evt_kind: string;
+      send_bytes: readonly number[] | null;
+      send_hex: string;
+      detail: string;
     }
   | {
       status: "err";
