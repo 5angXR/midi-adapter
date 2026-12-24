@@ -1,5 +1,5 @@
 import type { ReactElement } from "react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import type { WasmClient } from "../engine/wasmClient";
 import type {
@@ -105,8 +105,8 @@ export function CapturePanel(props: {
     "请先选择抓包方式: 偷听官方软件选 USB 旁路抓包, 直接连硬件选 WebMIDI, 或直接导入 .pcapng / .jsonl.",
   );
 
-  const sources = collectSources(props.captureLog);
-  const sysexPrefixes = collectSysexPrefixes(props.captureLog);
+  const sources = useMemo(() => collectSources(props.captureLog), [props.captureLog]);
+  const sysexPrefixes = useMemo(() => collectSysexPrefixes(props.captureLog), [props.captureLog]);
   const bridgePortsActive =
     props.bridgePorts !== null &&
     props.bridgePorts.active_desc !== "unconnected" &&

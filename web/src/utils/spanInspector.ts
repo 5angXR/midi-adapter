@@ -15,6 +15,15 @@ export interface DecodedValItem {
   rawInt: number | null;
 }
 
+export interface SuggestedSubSplit {
+  startCol: number;
+  endCol: number;
+  role: "model_id" | "custom";
+  codec: FieldCodec;
+  label: string;
+  displayVal: string;
+}
+
 export interface SpanInspectResult {
   hexText: string;
   byteLen: number;
@@ -24,6 +33,7 @@ export interface SpanInspectResult {
   allNibble: boolean;
   bitSliceSummary: string | null;
   decodedItems: readonly DecodedValItem[];
+  subSplits: readonly SuggestedSubSplit[];
   lenRelation: string | null;
   peerEchoText: string | null;
   trajectoryText: string | null;
@@ -250,6 +260,129 @@ export function makeEmptyScope(): AnnotationScope {
   };
 }
 
+function isAsciiAlnum(byte: number): boolean {
+  return (
+    (byte >= 0x30 && byte <= 0x39) ||
+    (byte >= 0x41 && byte <= 0x5a) ||
+    (byte >= 0x61 && byte <= 0x7a)
+  );
+}
+
+/**
+ * Automatically detects mixed ASCII + integer sub-fields inside a multi-byte span.
+ * Example: [0x56, 0x45, 0x01, 0x2C] -> [0..2) ASCII "VE" + [2..4) U16 BE "300 (0x12C)".
+ */
+export function suggestSubSplits(
+  slice: readonly number[],
+  baseCol: number,
+): readonly SuggestedSubSplit[] {
+  const len = arrLen(slice);
+  if (len < 3) {
+    return [];
+  }
+  const splits: SuggestedSubSplit[] = [];
+  let pos = 0;
+  let sawAscii = false;
+  let sawNonAscii = false;
+
+  while (pos < len) {
+    if (isAsciiAlnum(slice[pos] ?? 0)) {
+      const start = pos;
+      while (pos < len && isAsciiAlnum(slice[pos] ?? 0)) {
+        pos += 1;
+      }
+      if (pos - start >= 2) {
+        sawAscii = true;
+        const text = slice
+          .slice(start, pos)
+          .map((b) => byteToAsciiChar(b))
+          .join("");
+        splits.push({
+          startCol: baseCol + start,
+          endCol: baseCol + pos,
+          role: "model_id",
+          codec: "ascii",
+          label: `标识 ${text}`,
+          displayVal: `"${text}"`,
+        });
+      } else {
+        pos = start;
+        const end = Math.min(len, pos + 1);
+        const raw = slice[pos] ?? 0;
+        sawNonAscii = true;
+        splits.push({
+          startCol: baseCol + pos,
+          endCol: baseCol + end,
+          role: "custom",
+          codec: "u8",
+          label: "子字段",
+          displayVal: fmtDecHex(raw),
+        });
+        pos = end;
+      }
+    } else {
+      const start = pos;
+      while (pos < len && !isAsciiAlnum(slice[pos] ?? 0)) {
+        pos += 1;
+      }
+      sawNonAscii = true;
+      const chunk = slice.slice(start, pos);
+      const cLen = arrLen(chunk);
+      if (cLen === 1) {
+        const val = chunk[0] ?? 0;
+        splits.push({
+          startCol: baseCol + start,
+          endCol: baseCol + pos,
+          role: "custom",
+          codec: "u8",
+          label: "子值 U8",
+          displayVal: fmtDecHex(val),
+        });
+      } else if (cLen === 2) {
+        const val = readUIntBe(chunk);
+        splits.push({
+          startCol: baseCol + start,
+          endCol: baseCol + pos,
+          role: "custom",
+          codec: "u16_be",
+          label: "子值 U16",
+          displayVal: fmtDecHex(val),
+        });
+      } else if (cLen === 3) {
+        const val = readUIntBe(chunk);
+        splits.push({
+          startCol: baseCol + start,
+          endCol: baseCol + pos,
+          role: "custom",
+          codec: "u24_be",
+          label: "子值 U24",
+          displayVal: fmtDecHex(val),
+        });
+      } else if (cLen === 4) {
+        const val = readUIntBe(chunk);
+        splits.push({
+          startCol: baseCol + start,
+          endCol: baseCol + pos,
+          role: "custom",
+          codec: "u32_be",
+          label: "子值 U32",
+          displayVal: fmtDecHex(val),
+        });
+      } else {
+        splits.push({
+          startCol: baseCol + start,
+          endCol: baseCol + pos,
+          role: "custom",
+          codec: "raw_bytes",
+          label: "子段",
+          displayVal: chunk.map((b) => toHexByte(b)).join(" "),
+        });
+      }
+    }
+  }
+  return sawAscii && sawNonAscii && arrLen(splits) >= 2 ? splits : [];
+}
+
 export function inspectByteSpan(args: {
   currBytes: readonly number[];
   familySamples: readonly (readonly number[])[];
@@ -390,6 +523,8 @@ export function inspectByteSpan(args: {
     }
   }
 
+  const subSplits = suggestSubSplits(slice, clampedStart);
+
   return {
     hexText: strLen(hexText) > 0 ? hexText : "(空)",
     byteLen,
@@ -399,6 +534,7 @@ export function inspectByteSpan(args: {
     allNibble,
     bitSliceSummary,
     decodedItems,
+    subSplits,
     lenRelation,
     peerEchoText,
     trajectoryText,

@@ -829,3 +829,47 @@ code {
   background: #92400e;
   color: #fef3c7;
 }
+
+.dissect-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dissect-node {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.dissect-branch {
+  color: #64748b;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+
+.dissect-val {
+  color: #7dd3fc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.pair-sep-row td {
+  background: #0f172a;
+  color: #38bdf8;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-top: 2px solid #334155;
+  border-bottom: 1px solid #1e293b;
+}
+
+.pair-h2d-row .align-row-head {
+  color: #6ee7b7;
+}
+
+.pair-d2h-row .align-row-head {
+  color: #fdba74;
+}

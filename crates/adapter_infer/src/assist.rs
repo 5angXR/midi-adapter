@@ -225,17 +225,18 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
         hdr_groups[0].opcode_col = global_opcode_col;
     }
 
+    let mut frame_to_hdr: Vec<usize> = vec![0; frames.len()];
+    for (gi, grp) in hdr_groups.iter().enumerate() {
+        for &f_idx in &grp.frame_indices {
+            frame_to_hdr[f_idx] = gi;
+        }
+    }
+
     let mut buckets: Vec<FamilyBucket> = Vec::new();
+    let mut frame_to_bucket: Vec<usize> = vec![0; frames.len()];
     for (idx, frame) in frames.iter().enumerate() {
         let sysex = is_sysex(&frame.bytes);
-        let hdr_grp = if sysex {
-            hdr_groups
-                .iter()
-                .position(|g| g.frame_indices.contains(&idx))
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        let hdr_grp = if sysex { frame_to_hdr[idx] } else { 0 };
         let op_byte = if sysex {
             hdr_groups[hdr_grp]
                 .opcode_col
@@ -250,33 +251,34 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
             op_byte,
             frame_len: frame.bytes.len(),
         };
-        if let Some(bucket) = buckets.iter_mut().find(|b| b.key == key) {
-            bucket.indices.push(idx);
+        if let Some(bi) = buckets.iter().position(|b| b.key == key) {
+            buckets[bi].indices.push(idx);
+            frame_to_bucket[idx] = bi;
         } else {
-            let id = make_family_id(&key, buckets.len());
+            let bi = buckets.len();
+            let id = make_family_id(&key, bi);
             buckets.push(FamilyBucket {
                 id,
                 key,
                 indices: vec![idx],
             });
+            frame_to_bucket[idx] = bi;
         }
     }
 
-    // Infer dominant Host->Dev <-> Dev->Host pairing only within the same USB endpoint.
+    // Infer dominant Host->Dev <-> Dev->Host pairing only within the same USB endpoint (O(N)).
     let mut pair_cnts: Vec<(usize, usize, usize)> = Vec::new();
     for idx in 0..frames.len().saturating_sub(1) {
         if frames[idx].dir == UsbDir::HostToDev
             && frames[idx + 1].dir == UsbDir::DevToHost
             && frames[idx].same_usb_ep(&frames[idx + 1])
         {
-            let b_req = buckets.iter().position(|b| b.indices.contains(&idx));
-            let b_rep = buckets.iter().position(|b| b.indices.contains(&(idx + 1)));
-            if let (Some(ri), Some(pi)) = (b_req, b_rep) {
-                if let Some(entry) = pair_cnts.iter_mut().find(|e| e.0 == ri && e.1 == pi) {
-                    entry.2 += 1;
-                } else {
-                    pair_cnts.push((ri, pi, 1));
-                }
+            let ri = frame_to_bucket[idx];
+            let pi = frame_to_bucket[idx + 1];
+            if let Some(entry) = pair_cnts.iter_mut().find(|e| e.0 == ri && e.1 == pi) {
+                entry.2 += 1;
+            } else {
+                pair_cnts.push((ri, pi, 1));
             }
         }
     }

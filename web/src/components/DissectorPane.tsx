@@ -1,11 +1,12 @@
 import type { ReactElement } from "react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import type {
   BitSlice,
   CapturedLogEntry,
   ColBehaviorDto,
   ColBehaviorKind,
+  DissectedFieldDto,
   FieldAnnotation,
   FieldCodec,
   FieldRole,
@@ -14,6 +15,7 @@ import type {
   UsbDirWire,
 } from "../types/protocol";
 import { arrLen, isNumNaN, toHexByte } from "../utils/platform";
+import type { SuggestedSubSplit } from "../utils/spanInspector";
 import {
   byteToAsciiChar,
   findColAnn,
@@ -74,6 +76,119 @@ function behaviorBadge(kind: ColBehaviorKind): string {
   }
 }
 
+function sameUsbEp(a: CapturedLogEntry, b: CapturedLogEntry): boolean {
+  const aZero = a.bus === 0 && a.dev_addr === 0;
+  const bZero = b.bus === 0 && b.dev_addr === 0;
+  return aZero || bZero || (a.bus === b.bus && a.dev_addr === b.dev_addr);
+}
+
+interface DirPair {
+  pairKey: string;
+  req: CapturedLogEntry;
+  rep: CapturedLogEntry | null;
+  dtMs: number;
+}
+
+/**
+ * Builds true directional pairs (Host->Dev paired with its actual subsequent Dev->Host reply
+ * on the same USB endpoint) instead of pairing all frames with one arbitrary sample.
+ */
+function buildDirectionalPairs(
+  entries: readonly CapturedLogEntry[],
+  focusSeq: number,
+  familySeqSet: ReadonlySet<number> | null,
+): readonly DirPair[] {
+  const pairs: DirPair[] = [];
+  const total = arrLen(entries);
+  for (let idx = 0; idx < total; idx += 1) {
+    const curr = entries[idx];
+    if (curr === undefined || curr.dir !== "Host -> Dev") {
+      continue;
+    }
+    let rep: CapturedLogEntry | null = null;
+    for (let scan = idx + 1; scan < total; scan += 1) {
+      const next = entries[scan];
+      if (next === undefined || !sameUsbEp(curr, next)) {
+        break;
+      }
+      if (arrLen(next.bytes) === 1 && (next.bytes[0] ?? 0) >= 0xf8) {
+        continue;
+      }
+      if (next.dir === "Dev -> Host") {
+        rep = next;
+        break;
+      }
+      break;
+    }
+    const matchesFocus =
+      familySeqSet === null
+        ? curr.seq === focusSeq || rep?.seq === focusSeq
+        : familySeqSet.has(curr.seq) || (rep !== null && familySeqSet.has(rep.seq));
+    if (matchesFocus) {
+      pairs.push({
+        pairKey: `p-${curr.seq}-${rep?.seq ?? "none"}`,
+        req: curr,
+        rep,
+        dtMs: rep === null ? 0 : Math.max(0, rep.ts_ms - curr.ts_ms),
+      });
+      if (arrLen(pairs) >= 6) {
+        break;
+      }
+    }
+  }
+  return pairs;
+}
+
+function renderFieldNodes(
+  nodes: readonly DissectedFieldDto[],
+  depth: number,
+  currDir: UsbDirWire,
+  currBytes: readonly number[],
+  annotations: readonly FieldAnnotation[],
+  onSelectSpan: (lo: number, hi: number) => void,
+  onEditAnn: (ann: FieldAnnotation) => void,
+): ReactElement[] {
+  const elems: ReactElement[] = [];
+  for (const fld of nodes) {
+    const indentPx = depth * 18;
+    const nodeKey = `dn-${depth}-${fld.start_col}-${fld.end_col}-${fld.role}-${fld.label}`;
+    const metaText = `[${fld.start_col}..${fld.end_col}) ${fld.label}${fld.codec !== "auto" ? ` (${fld.codec})` : ""}: ${fld.hex}`;
+    elems.push(
+      <div key={nodeKey} className="dissect-node" style={{ paddingLeft: `${indentPx}px` }}>
+        {depth > 0 && <span className="dissect-branch">|-</span>}
+        <ActionBtn
+          className={fld.is_conflict ? "cluster-chip active" : "cluster-chip"}
+          bgColor={fld.is_conflict ? "#b91c1c" : roleColor(fld.role)}
+          label={fld.is_conflict ? `[冲突] ${metaText}` : metaText}
+          title="点击选中并在右侧编辑此字段"
+          onClick={(): void => {
+            onSelectSpan(fld.start_col, fld.end_col);
+            const matched = findColAnn(annotations, fld.start_col, currDir, currBytes);
+            if (matched !== null) {
+              onEditAnn(matched);
+            }
+          }}
+        />
+        {fld.decoded_val !== "" && <span className="dissect-val">=&gt; {fld.decoded_val}</span>}
+      </div>,
+    );
+    if (arrLen(fld.children) > 0) {
+      elems.push(
+        ...renderFieldNodes(
+          fld.children,
+          depth + 1,
+          currDir,
+          currBytes,
+          annotations,
+          onSelectSpan,
+          onEditAnn,
+        ),
+      );
+    }
+  }
+  return elems;
+}
+
 export function DissectorPane(props: {
   sampleEntry: CapturedLogEntry | undefined;
   sampleSeqList: readonly CapturedLogEntry[];
@@ -87,12 +202,34 @@ export function DissectorPane(props: {
   activeCodec: FieldCodec;
   onSelectSpan: (lo: number, hi: number) => void;
   onPickCodec: (codec: FieldCodec) => void;
+  onApplySubSplits: (splits: readonly SuggestedSubSplit[]) => void;
   onEditAnn: (ann: FieldAnnotation) => void;
   onReplayWire: (bytes: Uint8Array) => void;
 }): ReactElement {
   const [dragAnchor, setDragAnchor] = useState<number | null>(null);
   const [isDragging, setIsDragging] = useState<boolean>(false);
-  const [showAlignMatrix, setShowAlignMatrix] = useState<boolean>(true);
+  const [showPairTable, setShowPairTable] = useState<boolean>(true);
+
+  const familySeqSet = useMemo((): ReadonlySet<number> | null => {
+    if (props.currFamily === null) {
+      return null;
+    }
+    const s = new Set<number>();
+    for (const idx of props.currFamily.sample_indices) {
+      const seq = props.sampleSeqList[idx]?.seq;
+      if (seq !== undefined) {
+        s.add(seq);
+      }
+    }
+    return s;
+  }, [props.currFamily, props.sampleSeqList]);
+
+  const dirPairs = useMemo((): readonly DirPair[] => {
+    if (props.sampleEntry === undefined) {
+      return [];
+    }
+    return buildDirectionalPairs(props.sampleSeqList, props.sampleEntry.seq, familySeqSet);
+  }, [props.sampleSeqList, props.sampleEntry, familySeqSet]);
 
   if (props.sampleEntry === undefined) {
     return (
@@ -114,11 +251,19 @@ export function DissectorPane(props: {
     selEnd > selStart &&
     selEnd <= arrLen(currBytes);
 
+  const activePair = dirPairs[0];
+  const partnerBytes =
+    activePair === undefined
+      ? null
+      : activePair.req.seq === entry.seq
+        ? (activePair.rep?.bytes ?? null)
+        : activePair.req.bytes;
+
   const inspectResult = hasValidSel
     ? inspectByteSpan({
         currBytes,
         familySamples: props.currFamily !== null ? props.currFamily.sample_frames : [currBytes],
-        pairedBytes: props.currFamily !== null ? props.currFamily.paired_sample : null,
+        pairedBytes: partnerBytes,
         startCol: selStart,
         endCol: selEnd,
         bitSlice: props.activeBitSlice,
@@ -131,44 +276,16 @@ export function DissectorPane(props: {
     colKey: `dc-${entry.seq}-${colPos}`,
   }));
 
-  const alignRows: readonly {
-    rowKey: string;
-    label: string;
-    cells: readonly { cellKey: string; colPos: number; val: number | undefined }[];
-    isPeer: boolean;
-  }[] =
-    props.currFamily === null
-      ? []
-      : [
-          ...props.currFamily.sample_frames.slice(0, 6).map((bytes, idx) => {
-            const sampleIdx = props.currFamily?.sample_indices[idx] ?? idx;
-            const rowKey = `fam-${props.currFamily?.family_id ?? "x"}-${sampleIdx}`;
-            return {
-              rowKey,
-              label: `#${props.sampleSeqList[sampleIdx]?.seq ?? idx + 1}`,
-              cells: currCols.map((col) => ({
-                cellKey: `${rowKey}-c${col.colPos}`,
-                colPos: col.colPos,
-                val: bytes[col.colPos],
-              })),
-              isPeer: false,
-            };
-          }),
-          ...(props.currFamily.paired_sample !== null
-            ? [
-                {
-                  rowKey: `peer-${props.currFamily.family_id}`,
-                  label: props.currFamily.dir === "HostToDev" ? "配对响应" : "配对请求",
-                  cells: currCols.map((col) => ({
-                    cellKey: `peer-${props.currFamily?.family_id ?? "x"}-c${col.colPos}`,
-                    colPos: col.colPos,
-                    val: props.currFamily?.paired_sample?.[col.colPos],
-                  })),
-                  isPeer: true,
-                },
-              ]
-            : []),
-        ];
+  const maxPairCols = dirPairs.reduce((acc, pair) => {
+    const reqLen = arrLen(pair.req.bytes);
+    const repLen = pair.rep === null ? 0 : arrLen(pair.rep.bytes);
+    return Math.max(acc, reqLen, repLen);
+  }, arrLen(currBytes));
+  const pairColCnt = Math.min(maxPairCols, 64);
+  const pairCols: { colPos: number; colKey: string }[] = [];
+  for (let colPos = 0; colPos < pairColCnt; colPos += 1) {
+    pairCols.push({ colPos, colKey: `pc-${colPos}` });
+  }
 
   const statusTag =
     props.dissectedFrame === null
@@ -186,7 +303,7 @@ export function DissectorPane(props: {
           <strong>
             帧 #{entry.seq}{" "}
             <span className={entry.dir === "Host -> Dev" ? "tag-h2d" : "tag-d2h"}>
-              {entry.dir === "Host -> Dev" ? "H->D" : "D->H"}
+              {entry.dir === "Host -> Dev" ? "上位机发" : "下位机发"}
             </span>{" "}
             <span className="tag-src">{entry.src_label}</span> ({arrLen(currBytes)}B)
           </strong>
@@ -204,7 +321,7 @@ export function DissectorPane(props: {
         <div className="inspector-box top-gap">
           <div className="row-gap">
             <span className="field-label">
-              Dissector 字段解析 ({props.dissectedFrame.covered_bytes}/
+              Dissector 嵌套字段树 ({props.dissectedFrame.covered_bytes}/
               {props.dissectedFrame.interior_bytes}B)
             </span>
             <span className="muted">{props.dissectedFrame.note}</span>
@@ -217,28 +334,16 @@ export function DissectorPane(props: {
               此帧尚无命中标注, 可点顶部 [一键智能预标注] 或在下方拖拽划选.
             </p>
           ) : (
-            <div className="cluster-list top-gap">
-              {props.dissectedFrame.fields.map((fld) => (
-                <ActionBtn
-                  key={`df-${fld.start_col}-${fld.end_col}-${fld.role}`}
-                  className="cluster-chip"
-                  bgColor={roleColor(fld.role)}
-                  label={`[${fld.start_col}..${fld.end_col}) ${fld.label}: ${fld.hex}`}
-                  title="点击高亮并在右侧编辑此字段"
-                  onClick={(): void => {
-                    props.onSelectSpan(fld.start_col, fld.end_col);
-                    const matched = findColAnn(
-                      props.annotations,
-                      fld.start_col,
-                      currDir,
-                      currBytes,
-                    );
-                    if (matched !== null) {
-                      props.onEditAnn(matched);
-                    }
-                  }}
-                />
-              ))}
+            <div className="dissect-tree top-gap">
+              {renderFieldNodes(
+                props.dissectedFrame.fields,
+                0,
+                currDir,
+                currBytes,
+                props.annotations,
+                props.onSelectSpan,
+                props.onEditAnn,
+              )}
             </div>
           )}
         </div>
@@ -365,6 +470,22 @@ export function DissectorPane(props: {
               />
             ))}
           </div>
+          {arrLen(inspectResult.subSplits) > 0 && (
+            <div className="row-gap top-gap">
+              <span className="tag-src">嵌套子字段建议</span>
+              <span className="mono muted">
+                {inspectResult.subSplits
+                  .map((sp) => `[${sp.startCol}..${sp.endCol}) ${sp.codec}=${sp.displayVal}`)
+                  .join(" + ")}
+              </span>
+              <ActionBtn
+                className="btn btn-accent btn-xs"
+                label="一键嵌套拆分为子字段"
+                title="保留父字段并在其内部自动添加上述子字段标注"
+                onClick={(): void => props.onApplySubSplits(inspectResult.subSplits)}
+              />
+            </div>
+          )}
           <div className="row-gap top-gap muted">
             {inspectResult.peerEchoText !== null && <span>{inspectResult.peerEchoText}</span>}
             {inspectResult.lenRelation !== null && <span>| {inspectResult.lenRelation}</span>}
@@ -378,22 +499,22 @@ export function DissectorPane(props: {
         </div>
       )}
 
-      {props.currFamily !== null && arrLen(alignRows) > 0 && (
+      {arrLen(dirPairs) > 0 && (
         <div className="top-gap">
           <CheckToggle
-            checked={showAlignMatrix}
-            label="显示多帧对齐与配对响应对照表"
-            onToggle={setShowAlignMatrix}
+            checked={showPairTable}
+            label={`显示方向配对对照表 (上位机发 <-> 下位机发, 共 ${arrLen(dirPairs)} 组)`}
+            onToggle={setShowPairTable}
           />
-          {showAlignMatrix && (
+          {showPairTable && (
             <div className="align-wrap top-gap">
               <table className="align-matrix">
                 <thead>
                   <tr>
-                    <th className="align-row-head">帧</th>
-                    {currCols.map((col) => (
+                    <th className="align-row-head">方向 / 帧号</th>
+                    {pairCols.map((col) => (
                       <th
-                        key={`ah-${props.currFamily?.family_id ?? "x"}-${col.colKey}`}
+                        key={col.colKey}
                         className={
                           hasValidSel && col.colPos >= selStart && col.colPos < selEnd
                             ? "align-col-head sel"
@@ -411,26 +532,56 @@ export function DissectorPane(props: {
                   </tr>
                 </thead>
                 <tbody>
-                  {alignRows.map((row) => (
-                    <tr key={row.rowKey} className={row.isPeer ? "align-peer-row" : undefined}>
-                      <td className="align-row-head">{row.label}</td>
-                      {row.cells.map((cell) => {
-                        const refByte = currBytes[cell.colPos];
-                        const isSame = cell.val !== undefined && cell.val === refByte;
-                        const cellCls =
-                          row.isPeer && isSame
-                            ? "align-cell echo"
-                            : !row.isPeer && !isSame
-                              ? "align-cell diff"
-                              : "align-cell";
-                        return (
-                          <td key={cell.cellKey} className={cellCls}>
-                            {cell.val === undefined ? "--" : toHexByte(cell.val)}
+                  {dirPairs.flatMap((pair, pairIdx) => {
+                    const reqRow = (
+                      <tr key={`${pair.pairKey}-h2d`} className="pair-h2d-row">
+                        <td className="align-row-head">
+                          #{pairIdx + 1} 上位机发 (帧 #{pair.req.seq})
+                        </td>
+                        {pairCols.map((col) => {
+                          const b = pair.req.bytes[col.colPos];
+                          return (
+                            <td key={`${pair.pairKey}-h-${col.colPos}`} className="align-cell">
+                              {b === undefined ? "--" : toHexByte(b)}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    );
+                    const repRow =
+                      pair.rep === null ? (
+                        <tr key={`${pair.pairKey}-d2h`} className="pair-d2h-row">
+                          <td className="align-row-head">#{pairIdx + 1} 下位机发 (无响应)</td>
+                          <td colSpan={arrLen(pairCols)} className="align-cell muted">
+                            单向发送, 无对应下位机回复
                           </td>
-                        );
-                      })}
-                    </tr>
-                  ))}
+                        </tr>
+                      ) : (
+                        <tr key={`${pair.pairKey}-d2h`} className="pair-d2h-row">
+                          <td className="align-row-head">
+                            #{pairIdx + 1} 下位机发 (帧 #{pair.rep.seq}, +{pair.dtMs}ms)
+                          </td>
+                          {pairCols.map((col) => {
+                            const reqB = pair.req.bytes[col.colPos];
+                            const repB = pair.rep?.bytes[col.colPos];
+                            const isEcho =
+                              reqB !== undefined && repB !== undefined && reqB === repB;
+                            const cellCls =
+                              repB === undefined
+                                ? "align-cell"
+                                : isEcho
+                                  ? "align-cell echo"
+                                  : "align-cell diff";
+                            return (
+                              <td key={`${pair.pairKey}-d-${col.colPos}`} className={cellCls}>
+                                {repB === undefined ? "--" : toHexByte(repB)}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      );
+                    return [reqRow, repRow];
+                  })}
                 </tbody>
               </table>
             </div>

@@ -12,7 +12,7 @@ import {
   parseCaptureImportText,
 } from "../utils/captureFormat";
 import { arrLen, toJsonStr, u8Len } from "../utils/platform";
-import { inspectByteSpan, makeEmptyScope } from "../utils/spanInspector";
+import { inspectByteSpan, makeEmptyScope, suggestSubSplits } from "../utils/spanInspector";
 import { applyStepLocks, setLockedField, unlockStepField } from "../utils/stepSync";
 
 async function loadRealWasm(): Promise<WasmClient> {
@@ -516,6 +516,13 @@ write_lens = { bit_offset = 8, bit_width = 8, signed = false, endian = "Little" 
     expect(nibSpan.allNibble).toBe(true);
     const nibBe = nibSpan.decodedItems.find((item) => item.codec === "nibble_be");
     expect(nibBe?.rawInt).toBe(0xe2);
+
+    const mixedSplits = suggestSubSplits([0x56, 0x45, 0x01, 0x2c], 4);
+    expect(arrLen(mixedSplits)).toBe(2);
+    expect(mixedSplits[0]?.codec).toBe("ascii");
+    expect(mixedSplits[0]?.displayVal).toBe('"VE"');
+    expect(mixedSplits[1]?.codec).toBe("u16_be");
+    expect(mixedSplits[1]?.displayVal).toBe("300 (0x12C)");
   });
 
   it("exports multi-line JSONL/JSON capture files and roundtrips legacy arrays", (): void => {

@@ -1112,3 +1112,75 @@ fn dynamic_prefix_tree_multi_reply_retry_dedup_and_dissect_coverage() {
     assert!(dissected.explained_cnt >= 5);
     assert_eq!(dissected.frames[1].status, FrameDissectStatus::Unmatched); // lone 0xF8 realtime
 }
+
+#[test]
+fn dissect_deduplicates_nests_subfields_and_catches_real_conflicts() {
+    let req = vec![
+        0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x11, 0x00, 0xF7,
+    ];
+    let frames = vec![DirectedFrame::new(1, 100, UsbDir::HostToDev, req.clone())];
+
+    // Parent [4..8) = 56 45 01 2C with nested children: [4..6) ASCII "VE" and [6..8) U16 BE 300.
+    // Plus a duplicate global Header [1..4) overridden by a scoped Header [1..4).
+    let mut scoped_hdr = FieldAnnotation::simple(1, 4, FieldRole::Header, "Scoped Hdr");
+    scoped_hdr.scope = AnnotationScope {
+        dir: Some(UsbDir::HostToDev),
+        exact_len: Some(req.len()),
+        match_col: None,
+        match_bytes: Vec::new(),
+    };
+    let mut asc = FieldAnnotation::simple(4, 6, FieldRole::ModelId, "Model");
+    asc.codec = FieldCodec::Ascii;
+    let mut ver = FieldAnnotation::simple(6, 8, FieldRole::Custom, "ProductId");
+    ver.codec = FieldCodec::U16Be;
+
+    let ann = UserAnnotations {
+        fields: vec![
+            FieldAnnotation::simple(1, 4, FieldRole::Header, "Global Hdr"),
+            scoped_hdr,
+            FieldAnnotation::simple(4, 8, FieldRole::Header, "VE Info"),
+            asc,
+            ver,
+            FieldAnnotation::simple(8, 9, FieldRole::Opcode, "Op"),
+            FieldAnnotation::simple(9, 10, FieldRole::Payload, "Arg"),
+        ],
+    };
+    let rep = dissect_capture(&frames, &ann, &[]);
+    let f0 = &rep.frames[0];
+    assert_eq!(f0.status, FrameDissectStatus::Explained);
+    // Scoped Hdr cleanly replaced Global Hdr -> no duplicate root node for [1..4).
+    let hdr_1_4_cnt = f0
+        .fields
+        .iter()
+        .filter(|n| n.start_col == 1 && n.end_col == 4)
+        .fold(0usize, |acc, _| acc + 1);
+    assert_eq!(hdr_1_4_cnt, 1);
+    assert_eq!(f0.fields[0].label, "Scoped Hdr");
+    // [4..8) nests [4..6) "VE" and [6..8) 300 (0x12C).
+    let ve_node = f0
+        .fields
+        .iter()
+        .find(|n| n.start_col == 4 && n.end_col == 8)
+        .expect("parent [4..8) node");
+    assert_eq!(ve_node.children.len(), 2);
+    assert_eq!(ve_node.children[0].decoded_val, "\"VE\"");
+    assert_eq!(ve_node.children[1].decoded_val, "300 (0x12C)");
+
+    // Partial-overlap crossing annotations must be flagged Partial (NOT Explained!).
+    let cross_ann = UserAnnotations {
+        fields: vec![
+            FieldAnnotation::simple(1, 6, FieldRole::Header, "A"),
+            FieldAnnotation::simple(4, 10, FieldRole::Payload, "B"),
+        ],
+    };
+    let cross_rep = dissect_capture(&frames, &cross_ann, &[]);
+    assert_eq!(cross_rep.frames[0].status, FrameDissectStatus::Partial);
+    assert!(cross_rep.frames[0].fields.iter().any(|n| n.is_conflict));
+
+    // Ignore-only coverage must NOT be marked Explained.
+    let ign_ann = UserAnnotations {
+        fields: vec![FieldAnnotation::simple(1, 10, FieldRole::Ignore, "Skip")],
+    };
+    let ign_rep = dissect_capture(&frames, &ign_ann, &[]);
+    assert_eq!(ign_rep.frames[0].status, FrameDissectStatus::Partial);
+}

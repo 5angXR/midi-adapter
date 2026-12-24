@@ -35,6 +35,7 @@ import {
   toHexByte,
   toJsonStr,
 } from "../utils/platform";
+import type { SuggestedSubSplit } from "../utils/spanInspector";
 import {
   formatScopeBadge,
   makeEmptyScope,
@@ -60,15 +61,17 @@ function toDirectedFrames(entries: readonly CapturedLogEntry[]): readonly Direct
   }));
 }
 
-function sampleForInspect(entries: readonly CapturedLogEntry[]): readonly CapturedLogEntry[] {
-  const maxInspect = 8192;
+function sampleForWork(
+  entries: readonly CapturedLogEntry[],
+  maxCnt: number,
+): readonly CapturedLogEntry[] {
   const total = arrLen(entries);
-  if (total <= maxInspect) {
+  if (total <= maxCnt) {
     return entries;
   }
-  const headKeep = 2048;
-  const tailKeep = 1024;
-  const midKeep = maxInspect - headKeep - tailKeep;
+  const headKeep = Math.floor(maxCnt * 0.375);
+  const tailKeep = Math.floor(maxCnt * 0.25);
+  const midKeep = maxCnt - headKeep - tailKeep;
   const midSpan = total - headKeep - tailKeep;
   const out: CapturedLogEntry[] = [...entries.slice(0, headKeep)];
   for (let idx = 0; idx < midKeep; idx += 1) {
@@ -169,6 +172,7 @@ export function TransactionWorkbench(props: {
 
   const [selectedFamilyId, setSelectedFamilyId] = useState<string>("");
   const [sampleIdx, setSampleIdx] = useState<number>(0);
+  const [framePage, setFramePage] = useState<number>(0);
   const [onlyUnexplained, setOnlyUnexplained] = useState<boolean>(false);
   const [inspectorTab, setInspectorTab] = useState<"field" | "step">("field");
   const [selectedFindingIdx, setSelectedFindingIdx] = useState<number | null>(null);
@@ -219,15 +223,18 @@ export function TransactionWorkbench(props: {
       : props.captureLog.slice(chosen.start_idx, chosen.end_idx);
   }, [props.captureLog, phases, selPhaseKey]);
 
+  const workCaptureLog = useMemo(() => sampleForWork(activeCaptureLog, 2048), [activeCaptureLog]);
+  const isSampled = arrLen(activeCaptureLog) > arrLen(workCaptureLog);
+
   const findings = useMemo(() => applyStepLocks(rawFindings, stepLocks), [rawFindings, stepLocks]);
 
-  // Inspect frame families & dynamic prefix tree when capture changes.
+  // Inspect frame families & dynamic prefix tree when sampled capture changes.
   useEffect((): void => {
-    if (arrLen(activeCaptureLog) === 0) {
+    if (arrLen(workCaptureLog) === 0) {
       setReport(null);
       return;
     }
-    const resp = props.wasm.inspectFrames(toDirectedFrames(sampleForInspect(activeCaptureLog)), {
+    const resp = props.wasm.inspectFrames(toDirectedFrames(workCaptureLog), {
       fields: [],
     });
     if (resp.status === "frames_inspected") {
@@ -236,30 +243,45 @@ export function TransactionWorkbench(props: {
         prev !== "" && !resp.report.families.some((f) => f.family_id === prev) ? "" : prev,
       );
     }
-  }, [props.wasm, activeCaptureLog]);
+  }, [props.wasm, workCaptureLog]);
 
-  // Bi-directional sync: auto-run learners & reverse dissector when annotations or capture change.
-  useEffect((): void => {
-    if (arrLen(activeCaptureLog) === 0) {
+  // Debounced bi-directional sync on bounded sample so editing annotations stays instantaneous.
+  useEffect((): (() => void) | undefined => {
+    if (arrLen(workCaptureLog) === 0) {
       setRawFindings([]);
       setDissectReport(null);
-      return;
+      return undefined;
     }
-    const directed = toDirectedFrames(activeCaptureLog);
-    const learned = props.wasm.learnTransactions(directed, { fields: annotations });
-    const nextFindings = learned.status === "tx_learned" ? learned.findings : [];
-    setRawFindings(nextFindings);
-    const dissected = props.wasm.dissectCapture(directed, { fields: annotations }, nextFindings);
-    if (dissected.status === "capture_dissected") {
-      setDissectReport(dissected.report);
+    const timerId = window.setTimeout((): void => {
+      const directed = toDirectedFrames(workCaptureLog);
+      const learned = props.wasm.learnTransactions(directed, { fields: annotations });
+      const nextFindings = learned.status === "tx_learned" ? learned.findings : [];
+      setRawFindings(nextFindings);
+      const dissected = props.wasm.dissectCapture(directed, { fields: annotations }, nextFindings);
+      if (dissected.status === "capture_dissected") {
+        setDissectReport(dissected.report);
+      }
+    }, 120);
+    return (): void => {
+      window.clearTimeout(timerId);
+    };
+  }, [props.wasm, workCaptureLog, annotations]);
+
+  const dissectBySeq = useMemo(() => {
+    const map = new Map<number, DissectReport["frames"][number]>();
+    if (dissectReport !== null) {
+      for (const f of dissectReport.frames) {
+        map.set(f.seq, f);
+      }
     }
-  }, [props.wasm, activeCaptureLog, annotations]);
+    return map;
+  }, [dissectReport]);
 
   const currFamily =
     report === null || selectedFamilyId === ""
       ? null
       : (report.families.find((f) => f.family_id === selectedFamilyId) ?? null);
-  const sampleEntry = activeCaptureLog[sampleIdx] ?? activeCaptureLog[0];
+  const sampleEntry = workCaptureLog[sampleIdx] ?? workCaptureLog[0];
   const currDir: UsbDirWire =
     sampleEntry === undefined
       ? "HostToDev"
@@ -276,9 +298,7 @@ export function TransactionWorkbench(props: {
         : [];
 
   const dissectedCurr =
-    dissectReport !== null && sampleEntry !== undefined
-      ? (dissectReport.frames.find((f) => f.seq === sampleEntry.seq) ?? null)
-      : null;
+    sampleEntry !== undefined ? (dissectBySeq.get(sampleEntry.seq) ?? null) : null;
 
   const activeBitSlice: BitSlice | null = useBitSlice
     ? {
@@ -453,6 +473,27 @@ export function TransactionWorkbench(props: {
     setStatusMsg(`已采纳: ${sug.annotation.label} (${sug.reason})`);
   };
 
+  const handleApplySubSplits = (splits: readonly SuggestedSubSplit[]): void => {
+    const scope = buildCurrScope();
+    let next = [...annotations];
+    for (const sp of splits) {
+      const childAnn: FieldAnnotation = {
+        start_col: sp.startCol,
+        end_col: sp.endCol,
+        role: sp.role,
+        label: sp.label,
+        custom_key: sp.role === "custom" ? `sub_${sp.startCol}_${sp.endCol}` : null,
+        codec: sp.codec,
+        constraint: { kind: "auto" },
+        scope,
+        bit_slice: null,
+      };
+      next = [...upsertAnn(next, childAnn)];
+    }
+    setAnnotations(next);
+    setStatusMsg(`已嵌套添加 ${arrLen(splits)} 个子字段标注 (父字段已保留).`);
+  };
+
   const handleSynthesizeTx = (): void => {
     const chosen = findings.filter((_, idx) => !excludedIdx.includes(idx));
     if (arrLen(chosen) === 0) {
@@ -511,14 +552,24 @@ export function TransactionWorkbench(props: {
         );
 
   const covPct = dissectReport === null ? 0 : Math.round(dissectReport.coverage_pct);
-  const frameListRows = activeCaptureLog
-    .map((entry, absIdx) => ({
-      entry,
-      absIdx,
-      dis: dissectReport?.frames[absIdx] ?? null,
-    }))
-    .filter((row) => !onlyUnexplained || row.dis?.status !== "explained")
-    .slice(0, 300);
+  const filteredRows = useMemo(
+    () =>
+      workCaptureLog
+        .map((entry, absIdx) => ({
+          entry,
+          absIdx,
+          dis: dissectBySeq.get(entry.seq) ?? null,
+        }))
+        .filter((row) => !onlyUnexplained || row.dis?.status !== "explained"),
+    [workCaptureLog, dissectBySeq, onlyUnexplained],
+  );
+  const pageSize = 100;
+  const totalFramePages = Math.max(1, Math.ceil(arrLen(filteredRows) / pageSize));
+  const safeFramePage = Math.min(framePage, totalFramePages - 1);
+  const frameListRows = filteredRows.slice(
+    safeFramePage * pageSize,
+    safeFramePage * pageSize + pageSize,
+  );
 
   return (
     <section className="panel-grid">
@@ -530,6 +581,9 @@ export function TransactionWorkbench(props: {
               <span className={covPct === 100 ? "badge badge-live" : "badge"}>
                 已解释 {dissectReport.explained_cnt}/{dissectReport.total_frames} ({covPct}%) · 部分{" "}
                 {dissectReport.partial_cnt} · 未覆盖 {dissectReport.unmatched_cnt}
+                {isSampled
+                  ? ` · 预览抽样 ${arrLen(workCaptureLog)}/${arrLen(activeCaptureLog)}`
+                  : ""}
               </span>
             )}
           </div>
@@ -790,23 +844,23 @@ export function TransactionWorkbench(props: {
           )}
 
           <div className="top-gap">
-            <span className="field-label">帧流 ({arrLen(frameListRows)})</span>
+            <span className="field-label">
+              帧流 ({safeFramePage + 1}/{totalFramePages} 页, 共 {arrLen(filteredRows)} 帧)
+            </span>
             <div className="chip-stack top-gap">
               {frameListRows.map((row) => {
-                const dotCls =
-                  row.dis === null
-                    ? "st-dot"
-                    : row.dis.status === "explained"
-                      ? "st-dot ok"
-                      : row.dis.status === "partial"
-                        ? "st-dot warn"
-                        : "st-dot bad";
+                const icon =
+                  row.dis?.status === "explained"
+                    ? "[OK]"
+                    : row.dis?.status === "partial"
+                      ? "[!]"
+                      : "[ ]";
                 return (
                   <ActionBtn
                     key={`fl-${row.entry.seq}-${row.absIdx}`}
                     className={row.absIdx === sampleIdx ? "frame-item active" : "frame-item"}
-                    label={`${row.dis?.status === "explained" ? "●" : row.dis?.status === "partial" ? "◐" : "○"} #${row.entry.seq} ${row.entry.dir === "Host -> Dev" ? "H->D" : "D->H"} ${arrLen(row.entry.bytes)}B`}
-                    title={row.dis === null ? "" : `${row.dis.note} | ${dotCls}`}
+                    label={`${icon} #${row.entry.seq} ${row.entry.dir === "Host -> Dev" ? "上位机" : "下位机"} ${arrLen(row.entry.bytes)}B`}
+                    title={row.dis === null ? "" : row.dis.note}
                     onClick={(): void => {
                       setSampleIdx(row.absIdx);
                       if (row.dis !== null && row.dis.finding_idx !== null) {
@@ -817,12 +871,30 @@ export function TransactionWorkbench(props: {
                 );
               })}
             </div>
+            {totalFramePages > 1 && (
+              <div className="row-gap top-gap">
+                <ActionBtn
+                  className="btn btn-secondary btn-xs"
+                  label="上页"
+                  title="上一页 100 帧"
+                  onClick={(): void => setFramePage(Math.max(0, safeFramePage - 1))}
+                />
+                <ActionBtn
+                  className="btn btn-secondary btn-xs"
+                  label="下页"
+                  title="下一页 100 帧"
+                  onClick={(): void =>
+                    setFramePage(Math.min(totalFramePages - 1, safeFramePage + 1))
+                  }
+                />
+              </div>
+            )}
           </div>
         </aside>
 
         <DissectorPane
           sampleEntry={sampleEntry}
-          sampleSeqList={activeCaptureLog}
+          sampleSeqList={workCaptureLog}
           currFamily={currFamily}
           activeBehaviors={activeBehaviors}
           dissectedFrame={dissectedCurr}
@@ -838,6 +910,7 @@ export function TransactionWorkbench(props: {
             setInspectorTab("field");
           }}
           onPickCodec={setAnnCodec}
+          onApplySubSplits={handleApplySubSplits}
           onEditAnn={loadIntoEditor}
           onReplayWire={props.onReplayWire}
         />

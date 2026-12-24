@@ -412,8 +412,12 @@ export interface DissectedFieldDto {
   start_col: number;
   end_col: number;
   role: FieldRole;
+  codec: FieldCodec;
   label: string;
   hex: string;
+  decoded_val: string;
+  is_conflict: boolean;
+  children: readonly DissectedFieldDto[];
 }
 
 export interface FrameDissectDto {

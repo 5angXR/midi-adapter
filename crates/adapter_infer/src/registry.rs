@@ -410,6 +410,7 @@ impl ProtocolLearner for HandshakePairLearner {
     fn analyze(&self, ctx: &LearnerCtx<'_>) -> Vec<LearnerFinding> {
         let chunk_keys = detect_chunk_run_keys(ctx.frames, ctx.annotations);
         let mut findings: Vec<LearnerFinding> = Vec::new();
+        let mut prev_first_idx: Option<usize> = None;
         let mut idx = 0usize;
         let mut step_num = 1usize;
 
@@ -431,16 +432,12 @@ impl ProtocolLearner for HandshakePairLearner {
                 continue;
             }
 
-            // Deduplicate consecutive identical Host->Dev retries on the same USB endpoint.
-            if let Some(prev_f) = findings.last_mut()
+            // Deduplicate consecutive identical Host->Dev retries on the same USB endpoint (O(1)).
+            if let Some(p_idx) = prev_first_idx
+                && let Some(prev_f) = findings.last_mut()
                 && prev_f.kind == "handshake_pair"
-                && let Some(TxStepSpec::SendAndExpect { send_hex, .. }) = prev_f.steps.first()
-                && *send_hex == format_hex(&curr.bytes)
-                && ctx
-                    .frames
-                    .iter()
-                    .find(|f| f.seq == prev_f.first_seq)
-                    .is_some_and(|pf| pf.same_usb_ep(curr))
+                && ctx.frames[p_idx].bytes == curr.bytes
+                && ctx.frames[p_idx].same_usb_ep(curr)
             {
                 prev_f.retry_cnt += 1;
                 prev_f.frame_cnt += 1;
@@ -534,6 +531,7 @@ impl ProtocolLearner for HandshakePairLearner {
                 envelopes: BTreeMap::new(),
                 summary,
             });
+            prev_first_idx = Some(idx);
             step_num += 1;
             idx += consumed.max(1);
         }
