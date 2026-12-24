@@ -649,3 +649,60 @@ async fn recorder_autoroll_avoids_overwrite_and_append_keeps_history() {
 
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[tokio::test]
+async fn ws_notifies_when_usb_dev_reenumerates_to_new_addr() {
+    let backend = Arc::new(LoopbackMitmBackend::new());
+    let cfg = BridgeCfg {
+        bind_addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        auth_token: StrBuf::from("reenum-tok"),
+        allowed_origins: vec![StrBuf::from("http://127.0.0.1:5173")],
+    };
+    let handle = start_bridge_server(cfg, Arc::clone(&backend) as Arc<dyn MidiPortBackend>)
+        .await
+        .unwrap();
+    let addr = handle.local_addr();
+
+    let mut req = format!("ws://{addr}/?token=reenum-tok")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("Origin", HdrVal::from_static("http://127.0.0.1:5173"));
+    let (ws, _resp) = connect_async(req).await.unwrap();
+    let (_sink, mut source) = ws.split();
+
+    backend.emit_tap(TapEvt {
+        dir: WireDir::HostToDev,
+        cable: 0,
+        bus: 1,
+        dev_addr: 3,
+        ts_us: 1000,
+        bytes: vec![0xF0, 0x21, 0x25, 0x01, 0x7E, 0x01, 0xF7],
+    });
+    backend.emit_tap(TapEvt {
+        dir: WireDir::HostToDev,
+        cable: 0,
+        bus: 1,
+        dev_addr: 4,
+        ts_us: 1_900_000,
+        bytes: vec![0xF0, 0x21, 0x25, 0x7F, 0x11, 0xF7],
+    });
+
+    let mut saw_notice = false;
+    for _ in 0..4 {
+        let msg = tokio::time::timeout(Duration::from_millis(500), source.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let WsMsg::Text(txt) = msg
+            && txt.contains("1:4")
+            && txt.contains("usbpcap_state")
+        {
+            saw_notice = true;
+            break;
+        }
+    }
+    assert!(saw_notice, "expected WS UsbpcapState re-enumeration notice");
+    handle.shutdown();
+}

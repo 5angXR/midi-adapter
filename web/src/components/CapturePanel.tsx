@@ -114,10 +114,14 @@ export function CapturePanel(props: {
   const usbCapturing = props.usbpcapState !== null && props.usbpcapState.active_desc !== "idle";
 
   const targetOpts = [
-    { val: "auto", label: "全部 USB 根集线器 (auto, 之后可在下方过滤单台)" },
+    {
+      val: "auto",
+      label:
+        "持续跟踪全部 USB 集线器 (推荐: 支持下位机重启切固件升级模式 / USB 地址变化, 自动过滤键鼠)",
+    },
     ...(props.usbpcapState?.devs ?? []).map((dev) => ({
       val: `dev:${dev.hub}|${dev.dev_addr}`,
-      label: `[驱动级仅抓此设备] ${dev.hub} #${dev.dev_addr} - ${dev.label}`,
+      label: `[驱动级仅锁此地址] ${dev.hub} #${dev.dev_addr} - ${dev.label}`,
     })),
     ...(props.usbpcapState?.hubs ?? []).map((hub) => ({
       val: `hub:${hub.path}`,
@@ -202,9 +206,17 @@ export function CapturePanel(props: {
     const absIdx = startIdx + offset;
     const prev = absIdx > 0 ? props.filteredLog[absIdx - 1] : undefined;
     const dtMs = prev === undefined ? 0 : Math.max(0, entry.ts_ms - prev.ts_ms);
+    const reenumFrom =
+      prev !== undefined &&
+      prev.dev_addr > 0 &&
+      entry.dev_addr > 0 &&
+      (prev.bus !== entry.bus || prev.dev_addr !== entry.dev_addr)
+        ? `USB ${prev.bus}:${prev.dev_addr}`
+        : null;
     return {
       rowKey: `cap-${entry.seq}-${entry.src_label}`,
       dtMs,
+      reenumFrom,
       entry,
       hex: bytesToHex(new Uint8Array(entry.bytes)),
     };
@@ -254,6 +266,21 @@ export function CapturePanel(props: {
               label="断开 MIDI 端口占用"
               title="释放硬件 MIDI 独占端口"
               onClick={props.onDisconnectBridgePorts}
+            />
+          </div>
+        )}
+
+        {props.bridgeConnected && targetChoice.startsWith("dev:") && (
+          <div className="warn-bar top-gap">
+            <span>
+              提示: 驱动级锁死单个 USB 地址后, 一旦下位机重启进入固件升级模式并分配到新 USB 地址,
+              后续升级数据包将无法被抓取! 抓跨重启升级流程请改选第一项 "持续跟踪全部 USB 集线器".
+            </span>
+            <ActionBtn
+              className="btn btn-secondary btn-xs"
+              label="一键切回持续跟踪模式"
+              title="切换为 auto 模式以持续捕获重启重枚举后的新 USB 地址"
+              onClick={(): void => setTargetChoice("auto")}
             />
           </div>
         )}
@@ -472,6 +499,32 @@ export function CapturePanel(props: {
           </FieldBox>
         </div>
 
+        {arrLen(sources) > 0 && (
+          <div className="cluster-list top-gap">
+            <span className="muted">
+              已捕获设备源 (默认全部纳入以防重启换地址漏包, 点击某项可静音排除):
+            </span>
+            {sources.map((src) => {
+              const isMuted = props.filterCfg.muted_srcs.includes(src.label);
+              return (
+                <ActionBtn
+                  key={`src-${src.label}`}
+                  className={isMuted ? "cluster-chip" : "cluster-chip active"}
+                  label={`${src.label} (${src.cnt} 帧)${isMuted ? " [已屏蔽]" : ""}`}
+                  title={isMuted ? "点击恢复显示此设备源" : "点击屏蔽此无关设备源"}
+                  onClick={(): void => {
+                    const nextMuted = isMuted
+                      ? props.filterCfg.muted_srcs.filter((item) => item !== src.label)
+                      : [...props.filterCfg.muted_srcs, src.label];
+                    props.onFilterChange({ ...props.filterCfg, muted_srcs: nextMuted });
+                    setLogPage(0);
+                  }}
+                />
+              );
+            })}
+          </div>
+        )}
+
         {arrLen(sysexPrefixes) > 0 && (
           <div className="cluster-list top-gap">
             <span className="muted">点击快速锁定某个 SysEx 协议头:</span>
@@ -584,23 +637,33 @@ export function CapturePanel(props: {
                 <span>操作</span>
               </div>
               {pageRows.map((row) => (
-                <div key={row.rowKey} className="hex-row">
-                  <span className="hex-meta">
-                    #{row.entry.seq} +{row.dtMs}ms
-                  </span>
-                  <span className="hex-line">
-                    <span className="tag-src">{row.entry.src_label}</span>{" "}
-                    <span className={row.entry.dir === "Host -> Dev" ? "tag-h2d" : "tag-d2h"}>
-                      {row.entry.dir === "Host -> Dev" ? "上位机->下位机" : "下位机->上位机"}
-                    </span>{" "}
-                    ({arrLen(row.entry.bytes)}B): {row.hex}
-                  </span>
-                  <ActionBtn
-                    className="btn btn-secondary btn-xs"
-                    label="重发"
-                    title="直接向已连接的硬件重发这一帧"
-                    onClick={(): void => props.onReplayWire(new Uint8Array(row.entry.bytes))}
-                  />
+                <div key={row.rowKey}>
+                  {row.reenumFrom !== null && (
+                    <div className="warn-bar" style={{ margin: "6px 0" }}>
+                      <span>
+                        [USB 设备重枚举 / 模式切换] {row.reenumFrom} -&gt; {row.entry.src_label}{" "}
+                        (间隔 +{row.dtMs}ms, 持续捕获已无缝衔接)
+                      </span>
+                    </div>
+                  )}
+                  <div className="hex-row">
+                    <span className="hex-meta">
+                      #{row.entry.seq} +{row.dtMs}ms
+                    </span>
+                    <span className="hex-line">
+                      <span className="tag-src">{row.entry.src_label}</span>{" "}
+                      <span className={row.entry.dir === "Host -> Dev" ? "tag-h2d" : "tag-d2h"}>
+                        {row.entry.dir === "Host -> Dev" ? "上位机->下位机" : "下位机->上位机"}
+                      </span>{" "}
+                      ({arrLen(row.entry.bytes)}B): {row.hex}
+                    </span>
+                    <ActionBtn
+                      className="btn btn-secondary btn-xs"
+                      label="重发"
+                      title="直接向已连接的硬件重发这一帧"
+                      onClick={(): void => props.onReplayWire(new Uint8Array(row.entry.bytes))}
+                    />
+                  </div>
                 </div>
               ))}
             </div>

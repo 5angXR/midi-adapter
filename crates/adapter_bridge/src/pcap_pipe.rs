@@ -317,32 +317,95 @@ pub fn build_usbpcap_args_filtered(hub_dev: &str, dev_addr: Option<u16>) -> Vec<
     }
 }
 
-/// Spawns `USBPcapCMD` using a specific binary path, optional device filter, and realtime suppression.
+/// Spawns `USBPcapCMD` with an auto-restart supervisor loop so USB bus resets during firmware
+/// mode switches never permanently terminate live capture.
 pub fn spawn_usbpcap_stream_filtered(
     exe: &Path,
     hub_dev: &str,
     dev_addr: Option<u16>,
     ignore_realtime: bool,
     backend: Arc<dyn MidiPortBackend>,
-    shutdown_rx: watch::Receiver<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<tokio::task::JoinHandle<Result<usize, BridgeError>>, BridgeError> {
+    let exe_owned = exe.to_path_buf();
     let args = build_usbpcap_args_filtered(hub_dev, dev_addr);
-    let mut child = Command::new(exe)
+    let mut first_child = Command::new(&exe_owned)
         .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()?;
-    let stdout = child
+    let first_stdout = first_child
         .stdout
         .take()
         .ok_or_else(|| BridgeError::Midi(StrBuf::from("failed to capture USBPcapCMD stdout")))?;
+
     let task = tokio::spawn(async move {
-        let res = pump_pcap_stream_filtered(stdout, backend, ignore_realtime, shutdown_rx).await;
-        let _ = child.kill().await;
-        res
+        let mut total_cnt = 0usize;
+        let mut curr_child = Some(first_child);
+        let mut curr_stdout = Some(first_stdout);
+
+        while !*shutdown_rx.borrow() {
+            let stdout = match curr_stdout.take() {
+                Some(handle) => handle,
+                None => {
+                    let mut child = match Command::new(&exe_owned)
+                        .args(&args)
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::inherit())
+                        .kill_on_drop(true)
+                        .spawn()
+                    {
+                        Ok(proc_h) => proc_h,
+                        Err(_) => {
+                            if wait_restart_or_shutdown(&mut shutdown_rx, 500).await {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    let Some(out_h) = child.stdout.take() else {
+                        let _ = child.kill().await;
+                        if wait_restart_or_shutdown(&mut shutdown_rx, 500).await {
+                            break;
+                        }
+                        continue;
+                    };
+                    curr_child = Some(child);
+                    out_h
+                }
+            };
+
+            let res = pump_pcap_stream_filtered(
+                stdout,
+                Arc::clone(&backend),
+                ignore_realtime,
+                shutdown_rx.clone(),
+            )
+            .await;
+            if let Some(mut child) = curr_child.take() {
+                let _ = child.kill().await;
+            }
+            if let Ok(cnt) = res {
+                total_cnt += cnt;
+            }
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if wait_restart_or_shutdown(&mut shutdown_rx, 250).await {
+                break;
+            }
+        }
+        Ok(total_cnt)
     });
     Ok(task)
+}
+
+async fn wait_restart_or_shutdown(shutdown_rx: &mut watch::Receiver<bool>, delay_ms: u64) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => *shutdown_rx.borrow(),
+        _ = shutdown_rx.changed() => *shutdown_rx.borrow(),
+    }
 }
 
 /// Spawns `USBPcapCMD -d <hub_dev> -A -o -` using a specific binary path and streams MIDI traffic.

@@ -263,6 +263,7 @@ async fn handle_ws_client(
 
     let (mut sink, mut source) = ws.split();
     let mut tap_rx = backend.subscribe_taps();
+    let mut seen_eps: Vec<(u16, u16)> = Vec::new();
 
     loop {
         tokio::select! {
@@ -271,6 +272,26 @@ async fn handle_ws_client(
                     let bin = encode_bin_ws_frame(tap.dir, tap.cable, tap.bus, tap.dev_addr, tap.ts_us, &tap.bytes);
                     if sink.send(WsMsg::Binary(bin.into())).await.is_err() {
                         break;
+                    }
+                    if tap.dev_addr > 0 {
+                        let ep = (tap.bus, tap.dev_addr);
+                        if !seen_eps.contains(&ep) {
+                            seen_eps.push(ep);
+                            if seen_eps.len() >= 2 {
+                                let evt = build_usbpcap_state(
+                                    &cap_mgr,
+                                    format!(
+                                        "检测到新枚举 USB 设备 {}:{} (模式切换/重连), 已自动持续捕获",
+                                        tap.bus, tap.dev_addr
+                                    ),
+                                )
+                                .await;
+                                let json = to_json_str(&evt)?;
+                                if sink.send(WsMsg::Text(json.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }

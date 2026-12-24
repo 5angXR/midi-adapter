@@ -359,9 +359,14 @@ export function ConsoleAndRouter(props: {
           {props.txSnap !== null && (
             <div className="top-gap">
               <p className="muted">
-                状态: <strong>{props.txSnap.status.state}</strong> | 进度:{" "}
-                {props.txSnap.completed_frames} / {props.txSnap.total_frames} ({progressPct}%) |{" "}
-                当前步骤: {props.txSnap.curr_label} | {props.txStatusNote}
+                状态:{" "}
+                <strong>
+                  {props.txSnap.status.state === "waiting_reconnect"
+                    ? "等待 USB 重枚举重连 (连续模式倒计时后自动继续; 单步模式确认重连后点 [发送下一帧])"
+                    : props.txSnap.status.state}
+                </strong>{" "}
+                | 进度: {props.txSnap.completed_frames} / {props.txSnap.total_frames} ({progressPct}
+                %) | 当前步骤: {props.txSnap.curr_label} | {props.txStatusNote}
               </p>
               <div className="progress-track">
                 <div className="progress-fill" style={{ width: `${progressPct}%` }} />
@@ -373,8 +378,17 @@ export function ConsoleAndRouter(props: {
               {plannedFrames.slice(0, 100).map((frame) => (
                 <div key={`plan-${frame.idx}`} className="hex-row">
                   <span className="hex-line">
-                    #{frame.idx} [{frame.label}] ({arrLen(frame.send_bytes)}B): {frame.send_hex}
-                    {frame.expect_mask !== null ? ` ==> 期待回复: ${frame.expect_mask}` : ""}
+                    {frame.wait_ms > 0 && arrLen(frame.send_bytes) === 0 ? (
+                      <>
+                        #{frame.idx} [等待重连屏障] 等待下位机 USB 重枚举{" "}
+                        <strong>{frame.wait_ms}ms</strong> ({frame.label})
+                      </>
+                    ) : (
+                      <>
+                        #{frame.idx} [{frame.label}] ({arrLen(frame.send_bytes)}B): {frame.send_hex}
+                        {frame.expect_mask !== null ? ` ==> 期待回复: ${frame.expect_mask}` : ""}
+                      </>
+                    )}
                   </span>
                 </div>
               ))}

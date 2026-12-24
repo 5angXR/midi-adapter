@@ -11,11 +11,12 @@ use adapter_core::{
     raw_to_phys, verify_dry_run,
 };
 use adapter_infer::{
-    ColProfile, ColRole, DirectedFrame, FrameAssistReport, InferredParam, LearnerCtx,
-    LearnerFinding, LearnerRegistry, MergeParamArgs, SynthSpecArgs, TimestampedFrame,
-    UserAnnotations, build_midpoint_replay, cluster_active_frames, infer_monotonic_sweep,
-    infer_snapshot_diff, infer_switch_toggle, inspect_frames, learn_quiet_mask,
-    merge_learned_param, profile_cluster, solve_integrity, synthesize_midispec, synthesize_tx_spec,
+    ColProfile, ColRole, DirectedFrame, DissectReport, FrameAssistReport, InferredParam,
+    LearnerCtx, LearnerFinding, LearnerRegistry, MergeParamArgs, SynthSpecArgs, TimestampedFrame,
+    UserAnnotations, build_midpoint_replay, cluster_active_frames, dissect_capture,
+    infer_monotonic_sweep, infer_snapshot_diff, infer_switch_toggle, inspect_frames,
+    learn_quiet_mask, merge_learned_param, profile_cluster, solve_integrity, synthesize_midispec,
+    synthesize_tx_spec,
 };
 use adapter_router::{DevSnap, RouteRule, RouterEngine};
 use serde::{Deserialize, Serialize};
@@ -147,6 +148,11 @@ pub enum WasmReq {
         frames: Vec<DirectedFrame>,
         annotations: UserAnnotations,
     },
+    DissectCapture {
+        frames: Vec<DirectedFrame>,
+        annotations: UserAnnotations,
+        findings: Vec<LearnerFinding>,
+    },
     SynthesizeTxSpec {
         existing_toml: Option<StrBuf>,
         dev_id: StrBuf,
@@ -199,6 +205,7 @@ pub struct PlannedFrameDto {
     pub expect_mask: Option<StrBuf>,
     pub timeout_ms: u64,
     pub retries: u8,
+    pub wait_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,6 +311,9 @@ pub enum WasmResp {
     },
     FramesInspected {
         report: FrameAssistReport,
+    },
+    CaptureDissected {
+        report: DissectReport,
     },
     TxPlanned {
         frames: Vec<PlannedFrameDto>,
@@ -497,6 +507,13 @@ impl WasmWorkbench {
                 annotations,
             } => WasmResp::FramesInspected {
                 report: inspect_frames(&frames, &annotations),
+            },
+            WasmReq::DissectCapture {
+                frames,
+                annotations,
+                findings,
+            } => WasmResp::CaptureDissected {
+                report: dissect_capture(&frames, &annotations, &findings),
             },
             WasmReq::SynthesizeTxSpec {
                 existing_toml,
@@ -1163,6 +1180,7 @@ fn handle_plan_tx(
             expect_mask: item.expect_mask,
             timeout_ms: item.timeout_ms,
             retries: item.retries,
+            wait_ms: item.wait_ms,
         })
         .collect();
     WasmResp::TxPlanned { frames, diff }
@@ -1175,6 +1193,11 @@ fn map_tx_evt(runner: &TransactionRunner, evt: TxEvt) -> WasmResp {
             StrBuf::from("send_frame"),
             Some(bytes),
             format!("Dispatching frame #{idx}"),
+        ),
+        TxEvt::WaitingReconnect { idx, settle_ms } => (
+            StrBuf::from("waiting_reconnect"),
+            None,
+            format!("Waiting {settle_ms}ms for USB re-enumeration at step #{idx}"),
         ),
         TxEvt::StepAcked { idx } => (
             StrBuf::from("step_acked"),

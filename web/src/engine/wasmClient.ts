@@ -304,6 +304,19 @@ export class WasmClient {
     });
   }
 
+  public dissectCapture(
+    frames: readonly DirectedFrameDto[],
+    annotations: UserAnnotations,
+    findings: readonly LearnerFindingDto[],
+  ): WasmResp {
+    return this.execRaw({
+      op: "dissect_capture",
+      frames,
+      annotations,
+      findings,
+    });
+  }
+
   public synthesizeTxSpec(args: {
     existingToml: string | null;
     devId: string;

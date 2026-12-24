@@ -365,10 +365,10 @@ fn print_help() {
     println!("  --pcap-file <PATH>      Ingest an offline PCAP/PCAPNG capture on startup");
     println!("  --usbpcap-list          List detected USBPcap root-hub interfaces and exit");
     println!(
-        "  --usbpcap [TARGET]      Auto-capture all USBPcap hubs (`auto`, `1`, or `\\\\.\\USBPcap1`)"
+        "  --usbpcap [TARGET]      Auto-capture all hubs continuously (recommended for reboot/DFU switches)"
     );
     println!(
-        "  --usbpcap-dev <ADDR>    Filter live USBPcap capture to a single USB device address"
+        "  --usbpcap-dev <ADDR>    Lock capture to one USB address (avoid when device reboots into DFU)"
     );
     println!(
         "  --record <PATH>         Save all bidirectional MIDI/SysEx frames to JSONL (auto-rolls if exists)"

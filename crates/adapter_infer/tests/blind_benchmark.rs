@@ -8,11 +8,12 @@ use adapter_core::{
 };
 use adapter_infer::{
     AnnotationScope, ColRole, DirectedFrame, FieldAnnotation, FieldCodec, FieldConstraint,
-    FieldRole, InferredParam, LearnerCtx, LearnerFinding, LearnerRegistry, MergeParamArgs,
-    ProtocolLearner, SuggestionLayer, SynthSpecArgs, TimestampedFrame, UserAnnotations,
-    build_midpoint_replay, cluster_active_frames, infer_monotonic_sweep, infer_snapshot_diff,
-    infer_switch_toggle, inspect_frames, learn_quiet_mask, merge_learned_param, profile_cluster,
-    solve_integrity, synthesize_midispec, synthesize_tx_spec,
+    FieldRole, FrameDissectStatus, InferredParam, LearnerCtx, LearnerFinding, LearnerRegistry,
+    MergeParamArgs, ProtocolLearner, SuggestionLayer, SynthSpecArgs, TimestampedFrame,
+    UserAnnotations, build_midpoint_replay, cluster_active_frames, dissect_capture,
+    infer_monotonic_sweep, infer_snapshot_diff, infer_switch_toggle, inspect_frames,
+    learn_quiet_mask, merge_learned_param, profile_cluster, solve_integrity, synthesize_midispec,
+    synthesize_tx_spec,
 };
 
 struct XorShift64 {
@@ -617,6 +618,9 @@ impl ProtocolLearner for CustomTagLearner {
             confidence: 1.0,
             first_seq: 9999,
             frame_cnt: 1,
+            source_seqs: Vec::new(),
+            retry_cnt: 0,
+            extra_reply_masks: Vec::new(),
             steps: Vec::new(),
             envelopes: std::collections::BTreeMap::new(),
             summary: StrBuf::from("custom registered learner fired"),
@@ -636,19 +640,14 @@ fn registry_learns_annotated_firmware_update_transaction_and_replays_exact_bytes
         0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x12, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00,
         0x00, 0x00, 0xF7,
     ];
-    frames.push(DirectedFrame {
+    frames.push(DirectedFrame::new(
         seq,
-        ts_ms: 100,
-        dir: UsbDir::HostToDev,
-        bytes: hs_req.clone(),
-    });
+        100,
+        UsbDir::HostToDev,
+        hs_req.clone(),
+    ));
     seq += 1;
-    frames.push(DirectedFrame {
-        seq,
-        ts_ms: 101,
-        dir: UsbDir::DevToHost,
-        bytes: hs_rep,
-    });
+    frames.push(DirectedFrame::new(seq, 101, UsbDir::DevToHost, hs_rep));
     seq += 1;
 
     let firmware_bytes: Vec<u8> = (0u8..16).map(|i| (i * 5) & 0x7F).collect();
@@ -671,21 +670,21 @@ fn registry_learns_annotated_firmware_update_transaction_and_replays_exact_bytes
         frame.extend_from_slice(chunk);
         frame.push(0xF7);
         recorded_host.push(frame.clone());
-        frames.push(DirectedFrame {
+        frames.push(DirectedFrame::new(
             seq,
-            ts_ms: 200 + (idx as u64) * 10,
-            dir: UsbDir::HostToDev,
-            bytes: frame,
-        });
+            200 + (idx as u64) * 10,
+            UsbDir::HostToDev,
+            frame,
+        ));
         seq += 1;
-        frames.push(DirectedFrame {
+        frames.push(DirectedFrame::new(
             seq,
-            ts_ms: 202 + (idx as u64) * 10,
-            dir: UsbDir::DevToHost,
-            bytes: vec![
+            202 + (idx as u64) * 10,
+            UsbDir::DevToHost,
+            vec![
                 0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x21, idx as u8, 0x00, 0xF7,
             ],
-        });
+        ));
         seq += 1;
     }
 
@@ -693,12 +692,7 @@ fn registry_learns_annotated_firmware_update_transaction_and_replays_exact_bytes
         0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x2F, 0x01, 0xF7,
     ];
     recorded_host.push(fin_req.clone());
-    frames.push(DirectedFrame {
-        seq,
-        ts_ms: 300,
-        dir: UsbDir::HostToDev,
-        bytes: fin_req,
-    });
+    frames.push(DirectedFrame::new(seq, 300, UsbDir::HostToDev, fin_req));
 
     let ann = UserAnnotations {
         fields: vec![
@@ -712,7 +706,7 @@ fn registry_learns_annotated_firmware_update_transaction_and_replays_exact_bytes
 
     let mut registry = LearnerRegistry::with_defaults();
     registry.register(Box::new(CustomTagLearner));
-    assert_eq!(registry.list_learners().len(), 3);
+    assert_eq!(registry.list_learners().len(), 4);
 
     let findings = registry.run_all(&LearnerCtx {
         frames: &frames,
@@ -758,18 +752,8 @@ fn assist_auto_suggests_header_ascii_opcode_and_echo_on_two_voclas_frames() {
         0x00, 0x00, 0xF7,
     ];
     let frames = vec![
-        DirectedFrame {
-            seq: 1,
-            ts_ms: 100,
-            dir: UsbDir::HostToDev,
-            bytes: hs_req.clone(),
-        },
-        DirectedFrame {
-            seq: 2,
-            ts_ms: 101,
-            dir: UsbDir::DevToHost,
-            bytes: hs_rep,
-        },
+        DirectedFrame::new(1, 100, UsbDir::HostToDev, hs_req.clone()),
+        DirectedFrame::new(2, 101, UsbDir::DevToHost, hs_rep),
     ];
     let report = inspect_frames(&frames, &UserAnnotations::default());
     assert_eq!(report.shared_prefix_len, 8);
@@ -847,19 +831,9 @@ fn scoped_annotations_and_midi_u7_address_replay_exact_firmware_stream() {
         0x00, 0x00, 0xF7,
     ];
     recorded_host.push(hs_req.clone());
-    frames.push(DirectedFrame {
-        seq,
-        ts_ms: 100,
-        dir: UsbDir::HostToDev,
-        bytes: hs_req,
-    });
+    frames.push(DirectedFrame::new(seq, 100, UsbDir::HostToDev, hs_req));
     seq += 1;
-    frames.push(DirectedFrame {
-        seq,
-        ts_ms: 101,
-        dir: UsbDir::DevToHost,
-        bytes: hs_rep,
-    });
+    frames.push(DirectedFrame::new(seq, 101, UsbDir::DevToHost, hs_rep));
     seq += 1;
 
     // 4 chunks x 64B payload with 14-bit MidiU7Be address stride +64 (00 00 -> 00 40 -> 01 00 -> 01 40).
@@ -874,19 +848,19 @@ fn scoped_annotations_and_midi_u7_address_replay_exact_firmware_stream() {
         frame.extend_from_slice(chunk);
         frame.push(0xF7);
         recorded_host.push(frame.clone());
-        frames.push(DirectedFrame {
+        frames.push(DirectedFrame::new(
             seq,
-            ts_ms: 200 + (idx as u64) * 10,
-            dir: UsbDir::HostToDev,
-            bytes: frame,
-        });
+            200 + (idx as u64) * 10,
+            UsbDir::HostToDev,
+            frame,
+        ));
         seq += 1;
         // ACK includes a varying status byte at col 10 marked WildcardAny.
-        frames.push(DirectedFrame {
+        frames.push(DirectedFrame::new(
             seq,
-            ts_ms: 202 + (idx as u64) * 10,
-            dir: UsbDir::DevToHost,
-            bytes: vec![
+            202 + (idx as u64) * 10,
+            UsbDir::DevToHost,
+            vec![
                 0xF0,
                 0x21,
                 0x25,
@@ -900,7 +874,7 @@ fn scoped_annotations_and_midi_u7_address_replay_exact_firmware_stream() {
                 (0x10 + idx) as u8,
                 0xF7,
             ],
-        });
+        ));
         seq += 1;
     }
 
@@ -908,12 +882,7 @@ fn scoped_annotations_and_midi_u7_address_replay_exact_firmware_stream() {
         0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x2F, 0x01, 0xF7,
     ];
     recorded_host.push(fin_req.clone());
-    frames.push(DirectedFrame {
-        seq,
-        ts_ms: 300,
-        dir: UsbDir::HostToDev,
-        bytes: fin_req,
-    });
+    frames.push(DirectedFrame::new(seq, 300, UsbDir::HostToDev, fin_req));
 
     let scope_data = AnnotationScope {
         dir: Some(UsbDir::HostToDev),
@@ -990,4 +959,156 @@ fn scoped_annotations_and_midi_u7_address_replay_exact_firmware_stream() {
     let diff = verify_dry_run(&planned, &recorded_host);
     assert_eq!(diff.first_mismatch_idx, None, "diff: {}", diff.detail);
     assert_eq!(diff.matched_cnt, recorded_host.len());
+}
+
+#[test]
+fn cross_reboot_dual_mode_handshake_and_upgrade_replays_cleanly() {
+    // Phase 1: Normal mode at USB 1:3 (header F0 21 25 01, opcode at col 4).
+    let norm_req = vec![0xF0, 0x21, 0x25, 0x01, 0x01, 0x00, 0xF7];
+    let norm_rep = vec![0xF0, 0x21, 0x25, 0x01, 0x02, 0x01, 0xF7];
+    let reboot_cmd = vec![0xF0, 0x21, 0x25, 0x01, 0x7E, 0x01, 0xF7];
+    // Phase 2: Bootloader mode re-enumerates at USB 1:4 after 1800ms (header F0 21 25 7F 56 45 01 2C, opcode at col 8).
+    let dfu_req = vec![
+        0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x11, 0x00, 0x00, 0x38, 0x00, 0x0E, 0x02,
+        0xF7,
+    ];
+    let dfu_rep = vec![
+        0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x12, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0xF7,
+    ];
+
+    let frames = vec![
+        DirectedFrame::with_usb(1, 100, UsbDir::HostToDev, 1, 3, norm_req.clone()),
+        DirectedFrame::with_usb(2, 105, UsbDir::DevToHost, 1, 3, norm_rep.clone()),
+        DirectedFrame::with_usb(3, 120, UsbDir::HostToDev, 1, 3, reboot_cmd.clone()),
+        DirectedFrame::with_usb(4, 1920, UsbDir::HostToDev, 1, 4, dfu_req.clone()),
+        DirectedFrame::with_usb(5, 1925, UsbDir::DevToHost, 1, 4, dfu_rep.clone()),
+    ];
+    let recorded_host = vec![norm_req.clone(), reboot_cmd.clone(), dfu_req.clone()];
+
+    let report = inspect_frames(&frames, &UserAnnotations::default());
+    assert_eq!(report.phases.len(), 2);
+    assert_eq!(report.phases[0].dev_addr, 3);
+    assert_eq!(report.phases[1].dev_addr, 4);
+    // Multi-header isolation preserves opcode col 4 for normal mode AND opcode col 8 for DFU mode.
+    assert!(report.suggestions.iter().any(|s| {
+        s.layer == SuggestionLayer::Primary
+            && s.annotation.role == FieldRole::Opcode
+            && s.annotation.start_col == 4
+    }));
+    assert!(report.suggestions.iter().any(|s| {
+        s.layer == SuggestionLayer::Primary
+            && s.annotation.role == FieldRole::Opcode
+            && s.annotation.start_col == 8
+    }));
+
+    let primary_ann = UserAnnotations {
+        fields: report
+            .suggestions
+            .iter()
+            .filter(|s| s.layer == SuggestionLayer::Primary)
+            .map(|s| s.annotation.clone())
+            .collect(),
+    };
+    let findings = LearnerRegistry::with_defaults().run_all(&LearnerCtx {
+        frames: &frames,
+        annotations: &primary_ann,
+    });
+    // Order: normal handshake -> reboot cmd -> WaitReconnect -> DFU handshake.
+    assert_eq!(findings.len(), 4);
+    assert_eq!(findings[2].kind, "usb_reconnect");
+
+    let spec = synthesize_tx_spec(
+        None,
+        "ve-dual",
+        "VE Dual Mode",
+        "full_upgrade",
+        "Full Upgrade",
+        &findings,
+    )
+    .unwrap();
+    let planned = plan_transaction(&spec, "full_upgrade", &[], &NoopPluginHost).unwrap();
+    let diff = verify_dry_run(&planned, &recorded_host);
+    assert_eq!(diff.first_mismatch_idx, None, "diff: {}", diff.detail);
+    assert_eq!(diff.matched_cnt, 3);
+
+    // Run continuous state machine across WaitReconnect barrier.
+    let mut runner = adapter_core::TransactionRunner::new(
+        StrBuf::from("full_upgrade"),
+        planned,
+        adapter_core::TxRunMode::Continuous,
+    );
+    let e0 = runner.advance_step(0);
+    assert!(matches!(e0, adapter_core::TxEvt::SendFrame { idx: 0, .. }));
+    let e1 = runner.on_inbound(&norm_rep, 10);
+    assert!(matches!(e1, adapter_core::TxEvt::SendFrame { idx: 1, .. }));
+    let e2 = runner.advance_step(20);
+    let adapter_core::TxEvt::WaitingReconnect { settle_ms, .. } = e2 else {
+        panic!("expected WaitingReconnect, got {e2:?}");
+    };
+    assert!(settle_ms >= 1500);
+    assert_eq!(runner.poll_timeout(20 + 500), adapter_core::TxEvt::None);
+    let e3 = runner.poll_timeout(20 + settle_ms);
+    assert!(matches!(e3, adapter_core::TxEvt::SendFrame { idx: 3, .. }));
+    let e4 = runner.on_inbound(&dfu_rep, 20 + settle_ms + 5);
+    assert_eq!(e4, adapter_core::TxEvt::Completed);
+}
+
+#[test]
+fn dynamic_prefix_tree_multi_reply_retry_dedup_and_dissect_coverage() {
+    // Two modes share 5 identical prefix bytes (F0 21 25 7F 56), forking at col 5!
+    let mode_a_req1 = vec![0xF0, 0x21, 0x25, 0x7F, 0x56, 0x10, 0x01, 0x02, 0x01, 0xF7];
+    let mode_a_rep1 = vec![0xF0, 0x21, 0x25, 0x7F, 0x56, 0x10, 0x01, 0x02, 0x02, 0xF7];
+    let mode_a_rep2 = vec![0xF0, 0x21, 0x25, 0x7F, 0x56, 0x10, 0x01, 0x02, 0x03, 0xF7];
+
+    let mode_b_req1 = vec![
+        0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x11, 0x00, 0xF7,
+    ];
+    let mode_b_rep1 = vec![
+        0xF0, 0x21, 0x25, 0x7F, 0x56, 0x45, 0x01, 0x2C, 0x12, 0x00, 0xF7,
+    ];
+
+    let frames = vec![
+        DirectedFrame::new(1, 100, UsbDir::HostToDev, mode_a_req1.clone()),
+        DirectedFrame::new(2, 105, UsbDir::DevToHost, vec![0xF8]), // realtime noise skipped
+        DirectedFrame::new(3, 110, UsbDir::DevToHost, mode_a_rep1),
+        DirectedFrame::new(4, 120, UsbDir::DevToHost, mode_a_rep2),
+        DirectedFrame::new(5, 200, UsbDir::HostToDev, mode_b_req1.clone()),
+        DirectedFrame::new(6, 205, UsbDir::HostToDev, mode_b_req1), // duplicate retry
+        DirectedFrame::new(7, 210, UsbDir::DevToHost, mode_b_rep1),
+    ];
+
+    let report = inspect_frames(&frames, &UserAnnotations::default());
+    // Dynamic prefix tree splits at col 5 instead of collapsing to 5 bytes!
+    assert!(report.suggestions.iter().any(|s| {
+        s.layer == SuggestionLayer::Primary
+            && s.annotation.role == FieldRole::Header
+            && s.annotation.end_col == 8
+    }));
+
+    let primary_ann = UserAnnotations {
+        fields: report
+            .suggestions
+            .iter()
+            .filter(|s| s.layer == SuggestionLayer::Primary)
+            .map(|s| s.annotation.clone())
+            .collect(),
+    };
+    let findings = LearnerRegistry::with_defaults().run_all(&LearnerCtx {
+        frames: &frames,
+        annotations: &primary_ann,
+    });
+    assert_eq!(findings.len(), 2);
+    // First handshake captured 1-to-2 replies while skipping 0xF8.
+    assert_eq!(findings[0].extra_reply_masks.len(), 1);
+    assert!(findings[0].source_seqs.contains(&3));
+    assert!(findings[0].source_seqs.contains(&4));
+    // Second request deduplicated retry cleanly.
+    assert_eq!(findings[1].retry_cnt, 1);
+
+    // Reverse dissector classifies all covered frames cleanly.
+    let dissected = dissect_capture(&frames, &primary_ann, &findings);
+    assert_eq!(dissected.total_frames, 7);
+    assert!(dissected.explained_cnt >= 5);
+    assert_eq!(dissected.frames[1].status, FrameDissectStatus::Unmatched); // lone 0xF8 realtime
 }

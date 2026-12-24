@@ -36,11 +36,15 @@ export class WebMidiTransport {
     }
     const inputs: { id: string; name: string }[] = [];
     this.access.inputs.forEach((port) => {
-      inputs.push({ id: port.id, name: port.name ?? port.id });
+      if (port.state !== "disconnected") {
+        inputs.push({ id: port.id, name: port.name ?? port.id });
+      }
     });
     const outputs: { id: string; name: string }[] = [];
     this.access.outputs.forEach((port) => {
-      outputs.push({ id: port.id, name: port.name ?? port.id });
+      if (port.state !== "disconnected") {
+        outputs.push({ id: port.id, name: port.name ?? port.id });
+      }
     });
     return { inputs, outputs };
   }

@@ -13,6 +13,7 @@ import {
 } from "../utils/captureFormat";
 import { arrLen, toJsonStr, u8Len } from "../utils/platform";
 import { inspectByteSpan, makeEmptyScope } from "../utils/spanInspector";
+import { applyStepLocks, setLockedField, unlockStepField } from "../utils/stepSync";
 
 async function loadRealWasm(): Promise<WasmClient> {
   const wasmPath = resolve(__dirname, "../../public/adapter_wasm.wasm");
@@ -355,8 +356,8 @@ write_lens = { bit_offset = 8, bit_width = 8, signed = false, endian = "Little" 
     ];
     const learned = wasm.learnTransactions(
       [
-        { seq: 1, ts_ms: 10, dir: "host_to_dev", bytes: hsReq },
-        { seq: 2, ts_ms: 11, dir: "dev_to_host", bytes: hsRep },
+        { seq: 1, ts_ms: 10, dir: "host_to_dev", bus: 0, dev_addr: 0, bytes: hsReq },
+        { seq: 2, ts_ms: 11, dir: "dev_to_host", bus: 0, dev_addr: 0, bytes: hsRep },
       ],
       {
         fields: [
@@ -463,8 +464,8 @@ write_lens = { bit_offset = 8, bit_width = 8, signed = false, endian = "Little" 
     ];
     const inspected = wasm.inspectFrames(
       [
-        { seq: 1, ts_ms: 10, dir: "host_to_dev", bytes: hsReq },
-        { seq: 2, ts_ms: 11, dir: "dev_to_host", bytes: hsRep },
+        { seq: 1, ts_ms: 10, dir: "host_to_dev", bus: 0, dev_addr: 0, bytes: hsReq },
+        { seq: 2, ts_ms: 11, dir: "dev_to_host", bus: 0, dev_addr: 0, bytes: hsRep },
       ],
       { fields: [] },
     );
@@ -481,8 +482,8 @@ write_lens = { bit_offset = 8, bit_width = 8, signed = false, endian = "Little" 
       .map((s) => s.annotation);
     const learned = wasm.learnTransactions(
       [
-        { seq: 1, ts_ms: 10, dir: "host_to_dev", bytes: hsReq },
-        { seq: 2, ts_ms: 11, dir: "dev_to_host", bytes: hsRep },
+        { seq: 1, ts_ms: 10, dir: "host_to_dev", bus: 0, dev_addr: 0, bytes: hsReq },
+        { seq: 2, ts_ms: 11, dir: "dev_to_host", bus: 0, dev_addr: 0, bytes: hsRep },
       ],
       { fields: primaries },
     );
@@ -563,5 +564,85 @@ write_lens = { bit_offset = 8, bit_width = 8, signed = false, endian = "Little" 
     const reLegacy = parseCaptureImportText(legacySingleLine);
     expect(arrLen(reLegacy)).toBe(2);
     expect(reLegacy[0]?.bytes).toEqual([0xf0, 0x21, 0x25, 0x11, 0xf7]);
+  });
+
+  it("isolates dual-mode USB phases and emits WaitReconnect across reboot", async () => {
+    const wasm = await loadRealWasm();
+    const normReq = [0xf0, 0x21, 0x25, 0x01, 0x01, 0x00, 0xf7];
+    const normRep = [0xf0, 0x21, 0x25, 0x01, 0x02, 0x01, 0xf7];
+    const rebootCmd = [0xf0, 0x21, 0x25, 0x01, 0x7e, 0x01, 0xf7];
+    const dfuReq = [
+      0xf0, 0x21, 0x25, 0x7f, 0x56, 0x45, 0x01, 0x2c, 0x11, 0x00, 0x00, 0x38, 0x00, 0x0e, 0x02,
+      0xf7,
+    ];
+    const dfuRep = [
+      0xf0, 0x21, 0x25, 0x7f, 0x56, 0x45, 0x01, 0x2c, 0x12, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0xf7,
+    ];
+    const stream = [
+      { seq: 1, ts_ms: 100, dir: "host_to_dev" as const, bus: 1, dev_addr: 3, bytes: normReq },
+      { seq: 2, ts_ms: 105, dir: "dev_to_host" as const, bus: 1, dev_addr: 3, bytes: normRep },
+      { seq: 3, ts_ms: 120, dir: "host_to_dev" as const, bus: 1, dev_addr: 3, bytes: rebootCmd },
+      { seq: 4, ts_ms: 1920, dir: "host_to_dev" as const, bus: 1, dev_addr: 4, bytes: dfuReq },
+      { seq: 5, ts_ms: 1925, dir: "dev_to_host" as const, bus: 1, dev_addr: 4, bytes: dfuRep },
+    ];
+    const inspected = wasm.inspectFrames(stream, { fields: [] });
+    expect(inspected.status).toBe("frames_inspected");
+    if (inspected.status !== "frames_inspected") {
+      return;
+    }
+    expect(arrLen(inspected.report.phases)).toBe(2);
+    const primaries = inspected.report.suggestions
+      .filter((s) => s.layer === "primary")
+      .map((s) => s.annotation);
+    const learned = wasm.learnTransactions(stream, { fields: primaries });
+    expect(learned.status).toBe("tx_learned");
+    if (learned.status !== "tx_learned") {
+      return;
+    }
+    expect(learned.findings.some((f) => f.kind === "usb_reconnect")).toBe(true);
+    const synth = wasm.synthesizeTxSpec({
+      existingToml: null,
+      devId: "ve-dual",
+      devName: "VE Dual",
+      txId: "dual_fw",
+      txName: "Dual FW",
+      findings: learned.findings,
+    });
+    expect(synth.status).toBe("spec_exported");
+    if (synth.status !== "spec_exported") {
+      return;
+    }
+    const planned = wasm.planTransaction({
+      toml: synth.toml,
+      txId: "dual_fw",
+      payload: [],
+      recordedHostFrames: [normReq, rebootCmd, dfuReq],
+    });
+    expect(planned.status).toBe("tx_planned");
+    if (planned.status === "tx_planned") {
+      expect(planned.diff?.matched_cnt).toBe(3);
+      expect(planned.diff?.first_mismatch_idx).toBeNull();
+      expect(planned.frames.some((f) => f.wait_ms >= 1500)).toBe(true);
+    }
+
+    const dissected = wasm.dissectCapture(stream, { fields: primaries }, learned.findings);
+    expect(dissected.status).toBe("capture_dissected");
+    if (dissected.status === "capture_dissected") {
+      expect(dissected.report.total_frames).toBe(5);
+      expect(dissected.report.explained_cnt).toBeGreaterThanOrEqual(4);
+    }
+
+    const hsFinding = learned.findings[0];
+    if (hsFinding !== undefined) {
+      const locks = setLockedField({}, hsFinding, "timeout_ms", 2500);
+      const locked = applyStepLocks(learned.findings, locks);
+      expect(locked[0]?.steps[0]?.["timeout_ms"]).toBe(2500);
+      const unlocked = applyStepLocks(
+        learned.findings,
+        unlockStepField(locks, hsFinding, "timeout_ms"),
+      );
+      expect(unlocked[0]?.steps[0]?.["timeout_ms"]).toBe(1000);
+    }
   });
 });

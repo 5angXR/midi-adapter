@@ -21,7 +21,51 @@ pub struct DirectedFrame {
     pub seq: u64,
     pub ts_ms: u64,
     pub dir: UsbDir,
+    #[serde(default)]
+    pub bus: u16,
+    #[serde(default)]
+    pub dev_addr: u16,
     pub bytes: Vec<u8>,
+}
+
+impl DirectedFrame {
+    /// Creates a frame without USB endpoint metadata.
+    pub fn new(seq: u64, ts_ms: u64, dir: UsbDir, bytes: Vec<u8>) -> Self {
+        Self {
+            seq,
+            ts_ms,
+            dir,
+            bus: 0,
+            dev_addr: 0,
+            bytes,
+        }
+    }
+
+    /// Creates a frame tagged with its observed USB `(bus, dev_addr)` endpoint.
+    pub fn with_usb(
+        seq: u64,
+        ts_ms: u64,
+        dir: UsbDir,
+        bus: u16,
+        dev_addr: u16,
+        bytes: Vec<u8>,
+    ) -> Self {
+        Self {
+            seq,
+            ts_ms,
+            dir,
+            bus,
+            dev_addr,
+            bytes,
+        }
+    }
+
+    /// Returns `true` unless both frames carry distinct non-zero USB `(bus, dev_addr)` endpoints.
+    pub fn same_usb_ep(&self, other: &Self) -> bool {
+        let a_zero = self.bus == 0 && self.dev_addr == 0;
+        let b_zero = other.bus == 0 && other.dev_addr == 0;
+        a_zero || b_zero || (self.bus == other.bus && self.dev_addr == other.dev_addr)
+    }
 }
 
 /// Semantic role annotated by a human operator onto a byte column range.
@@ -275,6 +319,12 @@ pub struct LearnerFinding {
     pub confidence: f64,
     pub first_seq: u64,
     pub frame_cnt: usize,
+    #[serde(default)]
+    pub source_seqs: Vec<u64>,
+    #[serde(default)]
+    pub retry_cnt: u32,
+    #[serde(default)]
+    pub extra_reply_masks: Vec<StrBuf>,
     pub steps: Vec<TxStepSpec>,
     pub envelopes: BTreeMap<StrBuf, EnvelopeSpec>,
     pub summary: StrBuf,
@@ -305,11 +355,12 @@ impl LearnerRegistry {
         }
     }
 
-    /// Creates a registry pre-populated with built-in transaction and chunked-transfer learners.
+    /// Creates a registry pre-populated with built-in transaction, chunk, and reconnect learners.
     pub fn with_defaults() -> Self {
         let mut reg = Self::new();
         reg.register(Box::new(HandshakePairLearner));
         reg.register(Box::new(ChunkStreamLearner));
+        reg.register(Box::new(UsbReconnectLearner));
         reg
     }
 
@@ -326,13 +377,14 @@ impl LearnerRegistry {
             .collect()
     }
 
-    /// Runs every registered learner and returns findings sorted chronologically by `first_seq`.
+    /// Runs every registered learner and returns findings sorted chronologically, placing
+    /// `usb_reconnect` barriers right after the frame that triggered the reboot.
     pub fn run_all(&self, ctx: &LearnerCtx<'_>) -> Vec<LearnerFinding> {
         let mut out = Vec::new();
         for learner in &self.learners {
             out.extend(learner.analyze(ctx));
         }
-        out.sort_by_key(|item| item.first_seq);
+        out.sort_by_key(|item| (item.first_seq, u8::from(item.kind == "usb_reconnect")));
         out
     }
 }
@@ -357,7 +409,7 @@ impl ProtocolLearner for HandshakePairLearner {
 
     fn analyze(&self, ctx: &LearnerCtx<'_>) -> Vec<LearnerFinding> {
         let chunk_keys = detect_chunk_run_keys(ctx.frames, ctx.annotations);
-        let mut findings = Vec::new();
+        let mut findings: Vec<LearnerFinding> = Vec::new();
         let mut idx = 0usize;
         let mut step_num = 1usize;
 
@@ -379,23 +431,76 @@ impl ProtocolLearner for HandshakePairLearner {
                 continue;
             }
 
-            let reply = ctx
-                .frames
-                .get(idx + 1)
-                .filter(|next| next.dir == UsbDir::DevToHost && is_sysex(&next.bytes));
+            // Deduplicate consecutive identical Host->Dev retries on the same USB endpoint.
+            if let Some(prev_f) = findings.last_mut()
+                && prev_f.kind == "handshake_pair"
+                && let Some(TxStepSpec::SendAndExpect { send_hex, .. }) = prev_f.steps.first()
+                && *send_hex == format_hex(&curr.bytes)
+                && ctx
+                    .frames
+                    .iter()
+                    .find(|f| f.seq == prev_f.first_seq)
+                    .is_some_and(|pf| pf.same_usb_ep(curr))
+            {
+                prev_f.retry_cnt += 1;
+                prev_f.frame_cnt += 1;
+                prev_f.source_seqs.push(curr.seq);
+                idx += 1;
+                continue;
+            }
 
-            let (expect_mask, confidence, summary, consumed) = if let Some(rep) = reply {
-                let mask = build_reply_mask(&curr.bytes, &rep.bytes, ctx.annotations);
-                let echoed = echo_field_matches(&curr.bytes, &rep.bytes, ctx.annotations);
+            // Collect 1-to-N replies on the same USB endpoint within a 500ms window,
+            // skipping 1-byte realtime/heartbeat frames.
+            let mut replies: Vec<&DirectedFrame> = Vec::new();
+            let mut source_seqs: Vec<u64> = vec![curr.seq];
+            let mut scan = idx + 1;
+            while scan < ctx.frames.len() {
+                let next = &ctx.frames[scan];
+                if !curr.same_usb_ep(next) {
+                    break;
+                }
+                if next.bytes.len() == 1 && next.bytes[0] >= 0xF8 {
+                    scan += 1;
+                    continue;
+                }
+                if next.dir == UsbDir::DevToHost
+                    && is_sysex(&next.bytes)
+                    && next.ts_ms.saturating_sub(curr.ts_ms) <= 500
+                {
+                    replies.push(next);
+                    source_seqs.push(next.seq);
+                    scan += 1;
+                    continue;
+                }
+                break;
+            }
+
+            let mut extra_reply_masks = Vec::new();
+            let (expect_mask, confidence, summary) = if let Some(first_rep) = replies.first() {
+                let mask = build_reply_mask(&curr.bytes, &first_rep.bytes, ctx.annotations);
+                for extra in replies.iter().skip(1) {
+                    extra_reply_masks.push(build_reply_mask(
+                        &curr.bytes,
+                        &extra.bytes,
+                        ctx.annotations,
+                    ));
+                }
+                let echoed = echo_field_matches(&curr.bytes, &first_rep.bytes, ctx.annotations);
                 let conf = if echoed { 0.96 } else { 0.85 };
+                let multi_note = if replies.len() > 1 {
+                    format!(", {} replies", replies.len())
+                } else {
+                    StrBuf::new()
+                };
                 let sum = format!(
-                    "Host {}B -> Dev {}B reply (dt={}ms{})",
+                    "Host {}B -> Dev {}B reply (dt={}ms{}{})",
                     curr.bytes.len(),
-                    rep.bytes.len(),
-                    rep.ts_ms.saturating_sub(curr.ts_ms),
-                    if echoed { ", field echoed" } else { "" }
+                    first_rep.bytes.len(),
+                    first_rep.ts_ms.saturating_sub(curr.ts_ms),
+                    if echoed { ", field echoed" } else { "" },
+                    multi_note
                 );
-                (Some(mask), conf, sum, 2usize)
+                (Some(mask), conf, sum)
             } else {
                 (
                     None,
@@ -404,10 +509,10 @@ impl ProtocolLearner for HandshakePairLearner {
                         "Host {}B one-way command (no immediate reply)",
                         curr.bytes.len()
                     ),
-                    1usize,
                 )
             };
 
+            let consumed = scan.saturating_sub(idx);
             let label = format!("Step #{step_num} ({}B)", curr.bytes.len());
             findings.push(LearnerFinding {
                 learner_id: StrBuf::from(self.id()),
@@ -415,7 +520,10 @@ impl ProtocolLearner for HandshakePairLearner {
                 title: label.clone(),
                 confidence,
                 first_seq: curr.seq,
-                frame_cnt: consumed,
+                frame_cnt: source_seqs.len(),
+                source_seqs,
+                retry_cnt: 0,
+                extra_reply_masks,
                 steps: vec![TxStepSpec::SendAndExpect {
                     label,
                     send_hex: format_hex(&curr.bytes),
@@ -427,7 +535,59 @@ impl ProtocolLearner for HandshakePairLearner {
                 summary,
             });
             step_num += 1;
-            idx += consumed;
+            idx += consumed.max(1);
+        }
+        findings
+    }
+}
+
+/// Built-in learner detecting USB device re-enumeration transitions across mode switches.
+pub struct UsbReconnectLearner;
+
+impl ProtocolLearner for UsbReconnectLearner {
+    fn id(&self) -> &str {
+        "usb_reconnect"
+    }
+
+    fn desc(&self) -> &str {
+        "Detects USB device re-enumeration transitions across mode switches (normal -> bootloader)"
+    }
+
+    fn analyze(&self, ctx: &LearnerCtx<'_>) -> Vec<LearnerFinding> {
+        let mut findings: Vec<LearnerFinding> = Vec::new();
+        let mut last_ep: Option<(u16, u16, u64, u64)> = None;
+        for frame in ctx.frames {
+            if frame.bus == 0 && frame.dev_addr == 0 {
+                continue;
+            }
+            if let Some((prev_bus, prev_addr, prev_seq, prev_ts)) = last_ep
+                && (prev_bus != frame.bus || prev_addr != frame.dev_addr)
+            {
+                let dt_ms = frame.ts_ms.saturating_sub(prev_ts);
+                let settle_ms = dt_ms.saturating_add(1000).clamp(1500, 10_000);
+                let label = format!(
+                    "Wait USB Re-enum ({prev_bus}:{prev_addr} -> {}:{})",
+                    frame.bus, frame.dev_addr
+                );
+                findings.push(LearnerFinding {
+                    learner_id: StrBuf::from(self.id()),
+                    kind: StrBuf::from("usb_reconnect"),
+                    title: label.clone(),
+                    confidence: 0.98,
+                    first_seq: prev_seq,
+                    frame_cnt: 0,
+                    source_seqs: Vec::new(),
+                    retry_cnt: 0,
+                    extra_reply_masks: Vec::new(),
+                    steps: vec![TxStepSpec::WaitReconnect { label, settle_ms }],
+                    envelopes: BTreeMap::new(),
+                    summary: format!(
+                        "USB endpoint changed {prev_bus}:{prev_addr} -> {}:{} (observed dt={dt_ms}ms, wait {settle_ms}ms)",
+                        frame.bus, frame.dev_addr
+                    ),
+                });
+            }
+            last_ep = Some((frame.bus, frame.dev_addr, frame.seq, frame.ts_ms));
         }
         findings
     }
@@ -459,12 +619,37 @@ impl ProtocolLearner for ChunkStreamLearner {
             }
         }
 
-        let mut findings = Vec::new();
+        let mut findings: Vec<LearnerFinding> = Vec::new();
         for (stream_idx, (key, indices)) in grouped.into_iter().enumerate() {
             if indices.len() < 3 {
                 continue;
             }
-            let raw_frames: Vec<Vec<u8>> = indices
+            // Deduplicate consecutive identical Host->Dev retries so seq/addr stride stays exact.
+            let mut dedup_indices: Vec<usize> = Vec::with_capacity(indices.len());
+            let mut retry_cnt = 0u32;
+            let mut source_seqs: Vec<u64> = Vec::new();
+            for &idx in &indices {
+                let frame = &ctx.frames[idx];
+                source_seqs.push(frame.seq);
+                if let Some(next) = ctx.frames.get(idx + 1)
+                    && next.dir == UsbDir::DevToHost
+                    && is_sysex(&next.bytes)
+                    && frame.same_usb_ep(next)
+                {
+                    source_seqs.push(next.seq);
+                }
+                if let Some(&prev_idx) = dedup_indices.last()
+                    && ctx.frames[prev_idx].bytes == frame.bytes
+                {
+                    retry_cnt += 1;
+                } else {
+                    dedup_indices.push(idx);
+                }
+            }
+            if dedup_indices.len() < 3 {
+                continue;
+            }
+            let raw_frames: Vec<Vec<u8>> = dedup_indices
                 .iter()
                 .map(|&i| ctx.frames[i].bytes.clone())
                 .collect();
@@ -474,17 +659,27 @@ impl ProtocolLearner for ChunkStreamLearner {
             }
             let sample = &raw_frames[0];
             let has_op_ann = has_opcode_ann(UsbDir::HostToDev, sample, ctx.annotations);
-            let has_short_tail = if has_op_ann && let Some(&last_idx) = indices.last() {
-                ctx.frames.iter().skip(last_idx + 1).any(|cand| {
-                    cand.dir == UsbDir::HostToDev
+            let mut has_short_tail = false;
+            if has_op_ann && let Some(&last_idx) = indices.last() {
+                for (c_idx, cand) in ctx.frames.iter().enumerate().skip(last_idx + 1) {
+                    if cand.dir == UsbDir::HostToDev
                         && is_sysex(&cand.bytes)
                         && cand.bytes.len() < frame_len
                         && frame_group_key(cand.dir, &cand.bytes, ctx.annotations).tag == key.tag
-                })
-            } else {
-                false
-            };
-            let first_seq = ctx.frames[indices[0]].seq;
+                    {
+                        has_short_tail = true;
+                        source_seqs.push(cand.seq);
+                        if let Some(ack) = ctx.frames.get(c_idx + 1)
+                            && ack.dir == UsbDir::DevToHost
+                            && is_sysex(&ack.bytes)
+                            && cand.same_usb_ep(ack)
+                        {
+                            source_seqs.push(ack.seq);
+                        }
+                    }
+                }
+            }
+            let first_seq = ctx.frames[dedup_indices[0]].seq;
             let raw_ck = solve_integrity(&raw_frames).ok().map(|s| s.spec);
             let profiles = profile_cluster(&raw_frames);
 
@@ -541,7 +736,7 @@ impl ProtocolLearner for ChunkStreamLearner {
 
             let ack_mask = infer_chunk_ack_mask(
                 ctx.frames,
-                &indices,
+                &dedup_indices,
                 seq_info.as_ref().map(|s| s.abs_col),
                 ctx.annotations,
             );
@@ -553,6 +748,12 @@ impl ProtocolLearner for ChunkStreamLearner {
                 raw_frames.len(),
                 chunk_size
             )];
+            if retry_cnt > 0 {
+                summary_parts.push(format!("{retry_cnt} retry(s) deduped"));
+            }
+            if has_short_tail {
+                summary_parts.push(StrBuf::from("short tail merged"));
+            }
             if let Some(s) = &seq_info {
                 summary_parts.push(format!(
                     "seq@col{} (start={}, mod={})",
@@ -588,6 +789,9 @@ impl ProtocolLearner for ChunkStreamLearner {
                 },
                 first_seq,
                 frame_cnt: raw_frames.len(),
+                source_seqs,
+                retry_cnt,
+                extra_reply_masks: Vec::new(),
                 steps: vec![TxStepSpec::ChunkedTransfer {
                     label: title,
                     envelope: env_name,

@@ -75,17 +75,39 @@ pub struct AnnotationSuggestionDto {
     pub annotation: FieldAnnotation,
 }
 
+/// Contiguous run of captured frames sharing the same USB `(bus, dev_addr)` endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbPhaseDto {
+    pub phase_idx: usize,
+    pub bus: u16,
+    pub dev_addr: u16,
+    pub label: StrBuf,
+    pub start_idx: usize,
+    pub end_idx: usize,
+    pub frame_cnt: usize,
+}
+
 /// Full structural assistance report returned to the browser workbench.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrameAssistReport {
     pub shared_prefix_len: usize,
     pub opcode_col: Option<usize>,
+    pub phases: Vec<UsbPhaseDto>,
     pub families: Vec<FrameFamilyDto>,
     pub suggestions: Vec<AnnotationSuggestionDto>,
 }
 
+struct HeaderGroup {
+    id: StrBuf,
+    root: Vec<u8>,
+    frame_indices: Vec<usize>,
+    prefix_len: usize,
+    opcode_col: Option<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FamilyKey {
+    hdr_grp: usize,
     dir: UsbDir,
     is_sysex: bool,
     op_byte: Option<u8>,
@@ -98,37 +120,131 @@ struct FamilyBucket {
     indices: Vec<usize>,
 }
 
-/// Inspects captured frames and emits auto-grouped families, column traits, and smart suggestions.
+/// Builds contiguous USB communication phases so cross-reboot mode switches can be isolated cleanly.
+pub fn build_usb_phases(frames: &[DirectedFrame]) -> Vec<UsbPhaseDto> {
+    let mut phases: Vec<UsbPhaseDto> = Vec::new();
+    let mut curr_ep: Option<(u16, u16)> = None;
+    let mut start_idx = 0usize;
+
+    for (idx, frame) in frames.iter().enumerate() {
+        let ep = (frame.bus, frame.dev_addr);
+        if ep == (0, 0) {
+            continue;
+        }
+        match curr_ep {
+            None => {
+                curr_ep = Some(ep);
+                start_idx = idx;
+            }
+            Some(prev) if prev != ep => {
+                let phase_idx = phases.len();
+                let end_idx = idx;
+                let frame_cnt = end_idx.saturating_sub(start_idx);
+                phases.push(UsbPhaseDto {
+                    phase_idx,
+                    bus: prev.0,
+                    dev_addr: prev.1,
+                    label: format!(
+                        "阶段 #{} [USB {}:{}] (帧 #{}..#{}, {} 帧)",
+                        phase_idx + 1,
+                        prev.0,
+                        prev.1,
+                        frames[start_idx].seq,
+                        frames[end_idx.saturating_sub(1)].seq,
+                        frame_cnt
+                    ),
+                    start_idx,
+                    end_idx,
+                    frame_cnt,
+                });
+                curr_ep = Some(ep);
+                start_idx = idx;
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(last) = curr_ep {
+        let phase_idx = phases.len();
+        let end_idx = frames.len();
+        let frame_cnt = end_idx.saturating_sub(start_idx);
+        phases.push(UsbPhaseDto {
+            phase_idx,
+            bus: last.0,
+            dev_addr: last.1,
+            label: format!(
+                "阶段 #{} [USB {}:{}] (帧 #{}..#{}, {} 帧)",
+                phase_idx + 1,
+                last.0,
+                last.1,
+                frames[start_idx].seq,
+                frames[end_idx.saturating_sub(1)].seq,
+                frame_cnt
+            ),
+            start_idx,
+            end_idx,
+            frame_cnt,
+        });
+    }
+    phases
+}
+
+/// Inspects captured frames and emits USB phases, multi-header families, column traits, and suggestions.
 pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameAssistReport {
-    let sysex_frames: Vec<Vec<u8>> = frames
+    let phases = build_usb_phases(frames);
+    let sysex_indices: Vec<usize> = frames
         .iter()
-        .filter(|f| is_sysex(&f.bytes))
-        .map(|f| f.bytes.clone())
+        .enumerate()
+        .filter_map(|(idx, f)| if is_sysex(&f.bytes) { Some(idx) } else { None })
         .collect();
 
-    if sysex_frames.is_empty() {
+    if sysex_indices.is_empty() {
         return FrameAssistReport {
             shared_prefix_len: 0,
             opcode_col: None,
+            phases,
             families: build_non_sysex_families(frames),
             suggestions: Vec::new(),
         };
     }
 
+    let sysex_frames: Vec<Vec<u8>> = sysex_indices
+        .iter()
+        .map(|&i| frames[i].bytes.clone())
+        .collect();
     let min_sysex_len = sysex_frames.iter().map(Vec::len).min().unwrap_or(0);
     let raw_prefix = common_prefix_len(&sysex_frames);
     let shared_prefix_len = raw_prefix.min(min_sysex_len.saturating_sub(1));
+    let global_opcode_col = detect_opcode_col(&sysex_frames, shared_prefix_len, min_sysex_len, ann);
 
-    let opcode_col = detect_opcode_col(&sysex_frames, shared_prefix_len, min_sysex_len, ann);
+    // Partition SysEx frames with a dynamic prefix tree so dual-mode forks at any column never collapse.
+    let mut hdr_groups: Vec<HeaderGroup> = Vec::new();
+    split_header_groups(frames, &sysex_indices, 0, &mut hdr_groups);
+    let is_multi_hdr = hdr_groups.len() >= 2;
+    if !is_multi_hdr && !hdr_groups.is_empty() {
+        hdr_groups[0].prefix_len = shared_prefix_len;
+        hdr_groups[0].opcode_col = global_opcode_col;
+    }
+
     let mut buckets: Vec<FamilyBucket> = Vec::new();
     for (idx, frame) in frames.iter().enumerate() {
         let sysex = is_sysex(&frame.bytes);
+        let hdr_grp = if sysex {
+            hdr_groups
+                .iter()
+                .position(|g| g.frame_indices.contains(&idx))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let op_byte = if sysex {
-            opcode_col.and_then(|c| frame.bytes.get(c).copied())
+            hdr_groups[hdr_grp]
+                .opcode_col
+                .and_then(|c| frame.bytes.get(c).copied())
         } else {
             None
         };
         let key = FamilyKey {
+            hdr_grp,
             dir: frame.dir,
             is_sysex: sysex,
             op_byte,
@@ -146,10 +262,13 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
         }
     }
 
-    // Infer dominant Host->Dev <-> Dev->Host pairing across adjacent frames.
+    // Infer dominant Host->Dev <-> Dev->Host pairing only within the same USB endpoint.
     let mut pair_cnts: Vec<(usize, usize, usize)> = Vec::new();
     for idx in 0..frames.len().saturating_sub(1) {
-        if frames[idx].dir == UsbDir::HostToDev && frames[idx + 1].dir == UsbDir::DevToHost {
+        if frames[idx].dir == UsbDir::HostToDev
+            && frames[idx + 1].dir == UsbDir::DevToHost
+            && frames[idx].same_usb_ep(&frames[idx + 1])
+        {
             let b_req = buckets.iter().position(|b| b.indices.contains(&idx));
             let b_rep = buckets.iter().position(|b| b.indices.contains(&(idx + 1)));
             if let (Some(ri), Some(pi)) = (b_req, b_rep) {
@@ -173,76 +292,108 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
     }
 
     let mut suggestions: Vec<AnnotationSuggestionDto> = Vec::new();
-    if shared_prefix_len > 1 {
-        let hdr_slice = &sysex_frames[0][1..shared_prefix_len];
-        let ascii_runs = find_ascii_runs(&sysex_frames[0], 1, shared_prefix_len);
-        let ascii_note = if let Some((s, e, text)) = ascii_runs.first() {
-            format!(", 内含 ASCII 标识 \"{text}\" (列 {s}..{e})")
+    for (gi, grp) in hdr_groups.iter().enumerate() {
+        let grp_scope = if is_multi_hdr {
+            AnnotationScope {
+                dir: None,
+                exact_len: None,
+                match_col: Some(0),
+                match_bytes: grp.root.clone(),
+            }
         } else {
-            StrBuf::new()
+            AnnotationScope::default()
         };
-        suggestions.push(AnnotationSuggestionDto {
-            id: StrBuf::from("global-header"),
-            layer: SuggestionLayer::Primary,
-            family_id: None,
-            confidence: 0.95,
-            reason: format!(
-                "全部 {} 条 SysEx 帧在列 [1..{}) 共享相同固定前缀 ({}){}",
-                sysex_frames.len(),
-                shared_prefix_len,
-                format_hex(hdr_slice),
-                ascii_note
-            ),
-            annotation: FieldAnnotation::simple(
+        let first_frame = &frames[grp.frame_indices[0]].bytes;
+        let id_prefix = if is_multi_hdr {
+            grp.id.as_str()
+        } else {
+            "global"
+        };
+        if grp.prefix_len > 1 {
+            let hdr_slice = &first_frame[1..grp.prefix_len];
+            let ascii_runs = find_ascii_runs(first_frame, 1, grp.prefix_len);
+            let ascii_note = if let Some((s, e, text)) = ascii_runs.first() {
+                format!(", 内含 ASCII 标识 \"{text}\" (列 {s}..{e})")
+            } else {
+                StrBuf::new()
+            };
+            let mut hdr_ann = FieldAnnotation::simple(
                 1,
-                shared_prefix_len,
+                grp.prefix_len,
                 FieldRole::Header,
-                "公共帧头",
-            ),
-        });
-
-        for (run_idx, (s, e, text)) in ascii_runs.into_iter().enumerate() {
-            let mut detail_ann =
-                FieldAnnotation::simple(s, e, FieldRole::ModelId, &format!("标识 {text}"));
-            detail_ann.codec = FieldCodec::Ascii;
+                if is_multi_hdr {
+                    "协议帧头"
+                } else {
+                    "公共帧头"
+                },
+            );
+            hdr_ann.scope = grp_scope.clone();
             suggestions.push(AnnotationSuggestionDto {
-                id: format!("global-ascii-{run_idx}"),
-                layer: SuggestionLayer::Detail,
+                id: format!("{id_prefix}-header"),
+                layer: SuggestionLayer::Primary,
                 family_id: None,
-                confidence: 0.88,
-                reason: format!("帧头列 [{s}..{e}) 为连续可打印 ASCII 字符 \"{text}\""),
-                annotation: detail_ann,
+                confidence: 0.95,
+                reason: format!(
+                    "{} 条 SysEx 帧在列 [1..{}) 共享固定前缀 ({}){}",
+                    grp.frame_indices.len(),
+                    grp.prefix_len,
+                    format_hex(hdr_slice),
+                    ascii_note
+                ),
+                annotation: hdr_ann,
+            });
+
+            for (run_idx, (s, e, text)) in ascii_runs.into_iter().enumerate() {
+                let mut detail_ann =
+                    FieldAnnotation::simple(s, e, FieldRole::ModelId, &format!("标识 {text}"));
+                detail_ann.codec = FieldCodec::Ascii;
+                detail_ann.scope = grp_scope.clone();
+                suggestions.push(AnnotationSuggestionDto {
+                    id: format!("{id_prefix}-ascii-{run_idx}"),
+                    layer: SuggestionLayer::Detail,
+                    family_id: None,
+                    confidence: 0.88,
+                    reason: format!("帧头列 [{s}..{e}) 为连续可打印 ASCII 字符 \"{text}\""),
+                    annotation: detail_ann,
+                });
+            }
+        }
+
+        if let Some(op_col) = grp.opcode_col {
+            let mut op_vals: Vec<u8> = buckets
+                .iter()
+                .filter(|b| b.key.hdr_grp == gi)
+                .filter_map(|b| b.key.op_byte)
+                .collect();
+            op_vals.sort_unstable();
+            op_vals.dedup();
+            let vals_str = op_vals
+                .iter()
+                .map(|v| format!("0x{v:02X}"))
+                .collect::<Vec<StrBuf>>()
+                .join(" / ");
+            let mut op_ann =
+                FieldAnnotation::simple(op_col, op_col + 1, FieldRole::Opcode, "指令码");
+            op_ann.codec = FieldCodec::U8;
+            op_ann.scope = grp_scope;
+            suggestions.push(AnnotationSuggestionDto {
+                id: format!("{id_prefix}-opcode"),
+                layer: SuggestionLayer::Primary,
+                family_id: None,
+                confidence: 0.94,
+                reason: format!("前缀后第 1 个分流字节 (列 {op_col}), 取值涵盖 {vals_str}"),
+                annotation: op_ann,
             });
         }
     }
 
-    if let Some(op_col) = opcode_col {
-        let mut op_vals: Vec<u8> = buckets.iter().filter_map(|b| b.key.op_byte).collect();
-        op_vals.sort_unstable();
-        op_vals.dedup();
-        let vals_str = op_vals
-            .iter()
-            .map(|v| format!("0x{v:02X}"))
-            .collect::<Vec<StrBuf>>()
-            .join(" / ");
-        let mut op_ann = FieldAnnotation::simple(op_col, op_col + 1, FieldRole::Opcode, "指令码");
-        op_ann.codec = FieldCodec::U8;
-        suggestions.push(AnnotationSuggestionDto {
-            id: StrBuf::from("global-opcode"),
-            layer: SuggestionLayer::Primary,
-            family_id: None,
-            confidence: 0.94,
-            reason: format!("公共前缀后第 1 个分流字节 (列 {op_col}), 取值涵盖 {vals_str}"),
-            annotation: op_ann,
-        });
-    }
-
-    let body_start = opcode_col.map_or(shared_prefix_len, |c| c + 1);
     let mut seq_cols_by_bucket: Vec<Option<usize>> = vec![None; buckets.len()];
 
     // First pass: detect SeqCtr columns for HostToDev chunk streams so DevToHost ACKs can link.
     for (bi, bucket) in buckets.iter().enumerate() {
         if bucket.key.dir == UsbDir::HostToDev && bucket.key.is_sysex && bucket.indices.len() >= 3 {
+            let grp = &hdr_groups[bucket.key.hdr_grp];
+            let body_start = grp.opcode_col.map_or(grp.prefix_len, |c| c + 1);
             let fam_frames: Vec<Vec<u8>> = bucket
                 .indices
                 .iter()
@@ -257,6 +408,11 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
 
     let mut families: Vec<FrameFamilyDto> = Vec::with_capacity(buckets.len());
     for (bi, bucket) in buckets.iter().enumerate() {
+        let grp = &hdr_groups[bucket.key.hdr_grp];
+        let grp_prefix_len = grp.prefix_len;
+        let opcode_col = grp.opcode_col;
+        let body_start = opcode_col.map_or(grp_prefix_len, |c| c + 1);
+
         let fam_frames: Vec<Vec<u8>> = bucket
             .indices
             .iter()
@@ -265,23 +421,31 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
         let paired_idx = paired_map[bi];
         let paired_family_id = paired_idx.map(|pi| buckets[pi].id.clone());
         let paired_sample = paired_idx.map(|pi| frames[buckets[pi].indices[0]].bytes.clone());
-        let scope = AnnotationScope {
-            dir: Some(bucket.key.dir),
-            exact_len: Some(bucket.key.frame_len),
-            match_col: if bucket.key.op_byte.is_some() {
-                opcode_col
-            } else {
-                None
-            },
-            match_bytes: bucket.key.op_byte.map_or_else(Vec::new, |b| vec![b]),
+        let scope = if is_multi_hdr && bucket.key.is_sysex {
+            let match_end = opcode_col
+                .map_or(grp_prefix_len, |c| c + 1)
+                .min(bucket.key.frame_len);
+            AnnotationScope {
+                dir: Some(bucket.key.dir),
+                exact_len: Some(bucket.key.frame_len),
+                match_col: Some(0),
+                match_bytes: fam_frames[0][..match_end].to_vec(),
+            }
+        } else {
+            AnnotationScope {
+                dir: Some(bucket.key.dir),
+                exact_len: Some(bucket.key.frame_len),
+                match_col: if bucket.key.op_byte.is_some() {
+                    opcode_col
+                } else {
+                    None
+                },
+                match_bytes: bucket.key.op_byte.map_or_else(Vec::new, |b| vec![b]),
+            }
         };
 
-        let mut col_behaviors = init_col_behaviors(
-            &fam_frames,
-            shared_prefix_len,
-            opcode_col,
-            bucket.key.is_sysex,
-        );
+        let mut col_behaviors =
+            init_col_behaviors(&fam_frames, grp_prefix_len, opcode_col, bucket.key.is_sysex);
 
         if bucket.key.is_sysex && bucket.key.frame_len > body_start {
             let body_end = bucket.key.frame_len.saturating_sub(1);
@@ -658,7 +822,8 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
 
     FrameAssistReport {
         shared_prefix_len,
-        opcode_col,
+        opcode_col: global_opcode_col,
+        phases,
         families,
         suggestions,
     }
@@ -668,6 +833,7 @@ fn build_non_sysex_families(frames: &[DirectedFrame]) -> Vec<FrameFamilyDto> {
     let mut buckets: Vec<FamilyBucket> = Vec::new();
     for (idx, frame) in frames.iter().enumerate() {
         let key = FamilyKey {
+            hdr_grp: 0,
             dir: frame.dir,
             is_sysex: false,
             op_byte: None,
@@ -723,13 +889,80 @@ fn build_non_sysex_families(frames: &[DirectedFrame]) -> Vec<FrameFamilyDto> {
         .collect()
 }
 
+fn split_header_groups(
+    frames: &[DirectedFrame],
+    indices: &[usize],
+    depth: usize,
+    out: &mut Vec<HeaderGroup>,
+) {
+    if indices.is_empty() {
+        return;
+    }
+    let grp_bytes: Vec<Vec<u8>> = indices.iter().map(|&i| frames[i].bytes.clone()).collect();
+    let min_len = grp_bytes.iter().map(Vec::len).min().unwrap_or(0);
+    let p_len = common_prefix_len(&grp_bytes).min(min_len.saturating_sub(1));
+    let can_branch =
+        depth < 16 && indices.len() >= 2 && p_len >= 1 && p_len < min_len.saturating_sub(1);
+
+    if can_branch {
+        let mut branches: Vec<(u8, Vec<usize>)> = Vec::new();
+        for &idx in indices {
+            let byte = frames[idx].bytes[p_len];
+            if let Some((_, list)) = branches.iter_mut().find(|(b, _)| *b == byte) {
+                list.push(idx);
+            } else {
+                branches.push((byte, vec![idx]));
+            }
+        }
+        // Split as distinct protocol headers when every branch has >= 2 frames and at least
+        // one branch carries a longer static sub-prefix (e.g. normal mode vs DFU mode).
+        let all_multi = branches.iter().all(|(_, list)| list.len() >= 2);
+        let has_deep_branch = branches.iter().any(|(_, list)| {
+            if list.len() < 2 {
+                return false;
+            }
+            let sub_bytes: Vec<Vec<u8>> = list.iter().map(|&i| frames[i].bytes.clone()).collect();
+            let sub_min = sub_bytes.iter().map(Vec::len).min().unwrap_or(0);
+            let sub_p = common_prefix_len(&sub_bytes).min(sub_min.saturating_sub(1));
+            sub_p > p_len + 1
+        });
+
+        if branches.len() >= 2 && all_multi && has_deep_branch {
+            for (_, list) in branches {
+                split_header_groups(frames, &list, depth + 1, out);
+            }
+            return;
+        }
+    }
+
+    let root = frames[indices[0]].bytes[..p_len].to_vec();
+    let opcode_col = if p_len >= 2 && p_len < min_len.saturating_sub(1) {
+        let first = grp_bytes[0][p_len];
+        if grp_bytes.iter().any(|f| f[p_len] != first) {
+            Some(p_len)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let gid = format!("h{}", out.len());
+    out.push(HeaderGroup {
+        id: gid,
+        root,
+        frame_indices: indices.to_vec(),
+        prefix_len: p_len,
+        opcode_col,
+    });
+}
+
 fn make_family_id(key: &FamilyKey, idx: usize) -> StrBuf {
     let d = match key.dir {
         UsbDir::HostToDev => "h2d",
         UsbDir::DevToHost => "d2h",
     };
     match key.op_byte {
-        Some(op) => format!("{d}-op{op:02x}-{}b", key.frame_len),
+        Some(op) => format!("{d}-h{}-op{op:02x}-{}b", key.hdr_grp, key.frame_len),
         None => format!("{d}-f{idx}-{}b", key.frame_len),
     }
 }

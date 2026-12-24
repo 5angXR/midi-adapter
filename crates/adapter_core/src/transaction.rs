@@ -189,6 +189,10 @@ pub enum TxStepSpec {
         timeout_ms: u64,
         retries: u8,
     },
+    WaitReconnect {
+        label: StrBuf,
+        settle_ms: u64,
+    },
 }
 
 /// Concrete pre-expanded frame produced by `plan_transaction` for dry-run or execution.
@@ -203,6 +207,8 @@ pub struct PlannedTxFrame {
     pub expected_seq: Option<u8>,
     pub timeout_ms: u64,
     pub retries: u8,
+    #[serde(default)]
+    pub wait_ms: u64,
 }
 
 /// Result of comparing planned transaction frames against recorded `Host -> Dev` wire frames.
@@ -233,6 +239,10 @@ pub enum TxRunnerState {
         sent_at_ms: u64,
         attempts: u8,
     },
+    WaitingReconnect {
+        frame_idx: usize,
+        until_ms: u64,
+    },
     PausedReady {
         next_idx: usize,
     },
@@ -259,6 +269,7 @@ pub struct TxProgressSnap {
 pub enum TxEvt {
     None,
     SendFrame { idx: usize, bytes: Vec<u8> },
+    WaitingReconnect { idx: usize, settle_ms: u64 },
     StepAcked { idx: usize },
     Completed,
     Aborted { idx: usize, reason: StrBuf },
@@ -300,6 +311,7 @@ pub fn plan_transaction(
                     expected_seq: None,
                     timeout_ms: *timeout_ms,
                     retries: *retries,
+                    wait_ms: 0,
                 });
             }
             TxStepSpec::ChunkedTransfer {
@@ -371,47 +383,66 @@ pub fn plan_transaction(
                         expected_seq: seq_lens.map(|_| (eff_seq & 0xFF) as u8),
                         timeout_ms: *timeout_ms,
                         retries: *retries,
+                        wait_ms: 0,
                     });
                 }
+            }
+            TxStepSpec::WaitReconnect { label, settle_ms } => {
+                planned.push(PlannedTxFrame {
+                    idx: planned.len(),
+                    step_idx,
+                    chunk_idx: None,
+                    label: label.clone(),
+                    send_bytes: Vec::new(),
+                    expect_mask: None,
+                    expected_seq: None,
+                    timeout_ms: 0,
+                    retries: 0,
+                    wait_ms: (*settle_ms).max(1),
+                });
             }
         }
     }
     Ok(planned)
 }
 
-/// Byte-for-byte dry-run diff comparing planned frames against recorded `Host -> Dev` frames.
+/// Byte-for-byte dry-run diff comparing wire frames (skipping `WaitReconnect` barriers) against recorded `Host -> Dev` frames.
 pub fn verify_dry_run(planned: &[PlannedTxFrame], recorded_host_frames: &[Vec<u8>]) -> DryRunDiff {
-    let min_cnt = planned.len().min(recorded_host_frames.len());
+    let wire_planned: Vec<&PlannedTxFrame> = planned
+        .iter()
+        .filter(|frame| !frame.send_bytes.is_empty())
+        .collect();
+    let min_cnt = wire_planned.len().min(recorded_host_frames.len());
     let mut matched_cnt = 0usize;
     let mut first_mismatch_idx = None;
     for idx in 0..min_cnt {
-        if planned[idx].send_bytes == recorded_host_frames[idx] {
+        if wire_planned[idx].send_bytes == recorded_host_frames[idx] {
             matched_cnt += 1;
         } else if first_mismatch_idx.is_none() {
             first_mismatch_idx = Some(idx);
         }
     }
-    if first_mismatch_idx.is_none() && planned.len() != recorded_host_frames.len() {
+    if first_mismatch_idx.is_none() && wire_planned.len() != recorded_host_frames.len() {
         first_mismatch_idx = Some(min_cnt);
     }
     let detail = match first_mismatch_idx {
         None => format!(
             "Exact byte-for-byte match across all {} frame(s).",
-            planned.len()
+            wire_planned.len()
         ),
         Some(idx) if idx < min_cnt => format!(
             "Frame #{idx} differs (planned {}B vs recorded {}B).",
-            planned[idx].send_bytes.len(),
+            wire_planned[idx].send_bytes.len(),
             recorded_host_frames[idx].len()
         ),
         Some(idx) => format!(
             "Frame count differs at #{idx} (planned {} vs recorded {}).",
-            planned.len(),
+            wire_planned.len(),
             recorded_host_frames.len()
         ),
     };
     DryRunDiff {
-        planned_cnt: planned.len(),
+        planned_cnt: wire_planned.len(),
         recorded_cnt: recorded_host_frames.len(),
         matched_cnt,
         first_mismatch_idx,
@@ -449,7 +480,8 @@ impl TransactionRunner {
     /// Returns a serializable progress snapshot.
     pub fn snapshot(&self) -> TxProgressSnap {
         let curr_label = match &self.state {
-            TxRunnerState::WaitingAck { frame_idx, .. } => self
+            TxRunnerState::WaitingAck { frame_idx, .. }
+            | TxRunnerState::WaitingReconnect { frame_idx, .. } => self
                 .planned
                 .get(*frame_idx)
                 .map(|f| f.label.clone())
@@ -475,6 +507,14 @@ impl TransactionRunner {
     pub fn advance_step(&mut self, now_ms: u64) -> TxEvt {
         let next_idx = match self.state {
             TxRunnerState::PausedReady { next_idx } => next_idx,
+            TxRunnerState::WaitingReconnect { frame_idx, .. } => {
+                self.completed_frames = frame_idx + 1;
+                if frame_idx + 1 >= self.planned.len() {
+                    self.state = TxRunnerState::Completed;
+                    return TxEvt::Completed;
+                }
+                frame_idx + 1
+            }
             _ => return TxEvt::None,
         };
         self.dispatch_idx(next_idx, now_ms, 0)
@@ -523,41 +563,64 @@ impl TransactionRunner {
         }
     }
 
-    /// Polls ACK timeout; retries up to configured limit, then immediately aborts to protect device.
+    /// Polls ACK timeout or `WaitReconnect` settle timer; trips breaker if ACK retries exhaust.
     pub fn poll_timeout(&mut self, now_ms: u64) -> TxEvt {
-        let (frame_idx, sent_at_ms, attempts) = match self.state {
+        match self.state {
+            TxRunnerState::WaitingReconnect {
+                frame_idx,
+                until_ms,
+            } => {
+                if now_ms < until_ms {
+                    return TxEvt::None;
+                }
+                self.completed_frames = frame_idx + 1;
+                let next_idx = frame_idx + 1;
+                if next_idx >= self.planned.len() {
+                    self.state = TxRunnerState::Completed;
+                    return TxEvt::Completed;
+                }
+                match self.mode {
+                    TxRunMode::Step => {
+                        self.state = TxRunnerState::PausedReady { next_idx };
+                        TxEvt::StepAcked { idx: frame_idx }
+                    }
+                    TxRunMode::Continuous => self.dispatch_idx(next_idx, now_ms, 0),
+                }
+            }
             TxRunnerState::WaitingAck {
                 frame_idx,
                 sent_at_ms,
                 attempts,
-            } => (frame_idx, sent_at_ms, attempts),
-            _ => return TxEvt::None,
-        };
-        let Some(plan) = self.planned.get(frame_idx) else {
-            return TxEvt::None;
-        };
-        let timeout_ms = plan.timeout_ms.max(1);
-        if now_ms.saturating_sub(sent_at_ms) < timeout_ms {
-            return TxEvt::None;
+            } => {
+                let Some(plan) = self.planned.get(frame_idx) else {
+                    return TxEvt::None;
+                };
+                let timeout_ms = plan.timeout_ms.max(1);
+                if now_ms.saturating_sub(sent_at_ms) < timeout_ms {
+                    return TxEvt::None;
+                }
+                if attempts < plan.retries {
+                    return self.dispatch_idx(frame_idx, now_ms, attempts + 1);
+                }
+                self.trip_breaker(
+                    frame_idx,
+                    format!(
+                        "ACK timeout after {}ms ({} attempt(s)) on {}",
+                        timeout_ms,
+                        attempts + 1,
+                        plan.label
+                    ),
+                )
+            }
+            _ => TxEvt::None,
         }
-        if attempts < plan.retries {
-            return self.dispatch_idx(frame_idx, now_ms, attempts + 1);
-        }
-        self.trip_breaker(
-            frame_idx,
-            format!(
-                "ACK timeout after {}ms ({} attempt(s)) on {}",
-                timeout_ms,
-                attempts + 1,
-                plan.label
-            ),
-        )
     }
 
     /// Immediately aborts execution and prevents any further frames from being sent.
     pub fn abort(&mut self, reason: &str) -> TxEvt {
         let idx = match self.state {
-            TxRunnerState::WaitingAck { frame_idx, .. } => frame_idx,
+            TxRunnerState::WaitingAck { frame_idx, .. }
+            | TxRunnerState::WaitingReconnect { frame_idx, .. } => frame_idx,
             TxRunnerState::PausedReady { next_idx } => next_idx,
             _ => self.completed_frames,
         };
@@ -569,6 +632,16 @@ impl TransactionRunner {
             self.state = TxRunnerState::Completed;
             return TxEvt::Completed;
         };
+        if plan.wait_ms > 0 && plan.send_bytes.is_empty() {
+            self.state = TxRunnerState::WaitingReconnect {
+                frame_idx: idx,
+                until_ms: now_ms.saturating_add(plan.wait_ms),
+            };
+            return TxEvt::WaitingReconnect {
+                idx,
+                settle_ms: plan.wait_ms,
+            };
+        }
         let bytes = plan.send_bytes.clone();
         if plan.expect_mask.is_some() {
             self.state = TxRunnerState::WaitingAck {

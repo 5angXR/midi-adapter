@@ -236,6 +236,7 @@ export interface CapturedLogEntry {
 
 export interface CaptureFilterCfg {
   src_label: string;
+  muted_srcs: readonly string[];
   dir: "all" | "h2d" | "d2h";
   msg_kind: "all" | "sysex" | "channel";
   sysex_prefix: string;
@@ -354,9 +355,20 @@ export interface AnnotationSuggestionDto {
   annotation: FieldAnnotation;
 }
 
+export interface UsbPhaseDto {
+  phase_idx: number;
+  bus: number;
+  dev_addr: number;
+  label: string;
+  start_idx: number;
+  end_idx: number;
+  frame_cnt: number;
+}
+
 export interface FrameAssistReport {
   shared_prefix_len: number;
   opcode_col: number | null;
+  phases: readonly UsbPhaseDto[];
   families: readonly FrameFamilyDto[];
   suggestions: readonly AnnotationSuggestionDto[];
 }
@@ -369,6 +381,8 @@ export interface DirectedFrameDto {
   seq: number;
   ts_ms: number;
   dir: "host_to_dev" | "dev_to_host";
+  bus: number;
+  dev_addr: number;
   bytes: readonly number[];
 }
 
@@ -384,9 +398,45 @@ export interface LearnerFindingDto {
   confidence: number;
   first_seq: number;
   frame_cnt: number;
+  source_seqs?: readonly number[];
+  retry_cnt?: number;
+  extra_reply_masks?: readonly string[];
   steps: readonly Record<string, unknown>[];
   envelopes: Record<string, EnvelopeSpec>;
   summary: string;
+}
+
+export type FrameDissectStatus = "explained" | "partial" | "unmatched";
+
+export interface DissectedFieldDto {
+  start_col: number;
+  end_col: number;
+  role: FieldRole;
+  label: string;
+  hex: string;
+}
+
+export interface FrameDissectDto {
+  seq: number;
+  dir: UsbDirWire;
+  bus: number;
+  dev_addr: number;
+  status: FrameDissectStatus;
+  covered_bytes: number;
+  interior_bytes: number;
+  finding_idx: number | null;
+  finding_title: string | null;
+  fields: readonly DissectedFieldDto[];
+  note: string;
+}
+
+export interface DissectReport {
+  total_frames: number;
+  explained_cnt: number;
+  partial_cnt: number;
+  unmatched_cnt: number;
+  coverage_pct: number;
+  frames: readonly FrameDissectDto[];
 }
 
 export interface PlannedFrameDto {
@@ -397,6 +447,7 @@ export interface PlannedFrameDto {
   expect_mask: string | null;
   timeout_ms: number;
   retries: number;
+  wait_ms: number;
 }
 
 export interface DryRunDiffDto {
@@ -412,6 +463,7 @@ export type TxRunMode = "step" | "continuous";
 export type TxRunnerState =
   | { state: "idle" }
   | { state: "waiting_ack"; frame_idx: number; sent_at_ms: number; attempts: number }
+  | { state: "waiting_reconnect"; frame_idx: number; until_ms: number }
   | { state: "paused_ready"; next_idx: number }
   | { state: "completed" }
   | { state: "aborted"; reason: string; failed_idx: number };
@@ -477,6 +529,10 @@ export type WasmResp =
   | {
       status: "frames_inspected";
       report: FrameAssistReport;
+    }
+  | {
+      status: "capture_dissected";
+      report: DissectReport;
     }
   | {
       status: "tx_planned";

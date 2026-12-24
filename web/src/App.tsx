@@ -40,7 +40,7 @@ import {
   writeRef,
 } from "./utils/platform";
 
-const APP_VER = "0.3.1";
+const APP_VER = "0.3.2";
 const DEFAULT_MAX_CAPTURE_FRAMES = 500_000;
 const PRESERVE_HEAD_FRAMES = 64;
 
@@ -100,6 +100,7 @@ export function App(): ReactElement {
   const [capturePhase, setCapturePhase] = useState<"idle" | "quiet" | "action">("idle");
   const [filterCfg, setFilterCfg] = useState<CaptureFilterCfg>({
     src_label: "",
+    muted_srcs: [],
     dir: "all",
     msg_kind: "all",
     sysex_prefix: "",
@@ -136,10 +137,19 @@ export function App(): ReactElement {
   const pendingCaptureRef = useRef<CapturedLogEntry[]>([]);
   const flushTimerRef = useRef<number | null>(null);
   const wasmRef = useRef<WasmClient | null>(null);
+  const selMidiPortsRef = useRef<{ devIn: string; devOut: string; ctrlIn: string }>({
+    devIn: "",
+    devOut: "",
+    ctrlIn: "",
+  });
   const boundIdsRef = useRef<{ devId: string; ctrlId: string }>({
     devId: "",
     ctrlId: "",
   });
+
+  useEffect((): void => {
+    writeRef(selMidiPortsRef, { devIn: selDevIn, devOut: selDevOut, ctrlIn: selCtrlIn });
+  }, [selDevIn, selDevOut, selCtrlIn]);
 
   useEffect((): void => {
     writeRef(phaseRef, capturePhase);
@@ -378,14 +388,39 @@ export function App(): ReactElement {
     [recordInboundBytes],
   );
 
+  const pickHwPort = (
+    list: readonly { id: string; name: string }[],
+  ): { id: string; name: string } | undefined => {
+    return (
+      list.find((p) => !p.name.includes("Microsoft GS") && !p.name.includes("Midi Through")) ??
+      list[0]
+    );
+  };
+
   const handleConnectWebMidi = async (): Promise<void> => {
     try {
       const ports = await readRef(midiRef).connect((updated): void => {
         setWebPorts(updated);
+        const currSel = readRef(selMidiPortsRef);
+        const inLost = currSel.devIn !== "" && !updated.inputs.some((p) => p.id === currSel.devIn);
+        const outLost =
+          currSel.devOut !== "" && !updated.outputs.some((p) => p.id === currSel.devOut);
+        if (inLost || outLost) {
+          const nextIn = inLost ? (pickHwPort(updated.inputs)?.id ?? "") : currSel.devIn;
+          const nextOut = outLost ? (pickHwPort(updated.outputs)?.id ?? "") : currSel.devOut;
+          setSelDevIn(nextIn);
+          setSelDevOut(nextOut);
+          applyWebMidiBind(nextIn, nextOut, currSel.ctrlIn);
+          const nextName =
+            updated.inputs.find((p) => p.id === nextIn)?.name ??
+            updated.outputs.find((p) => p.id === nextOut)?.name ??
+            "待重新枚举";
+          setConnStatus(`webmidi 已自动跟随重连: ${nextName}`);
+        }
       });
       setWebPorts(ports);
-      const firstIn = ports.inputs[0]?.id ?? "";
-      const firstOut = ports.outputs[0]?.id ?? "";
+      const firstIn = pickHwPort(ports.inputs)?.id ?? "";
+      const firstOut = pickHwPort(ports.outputs)?.id ?? "";
       setSelDevIn(firstIn);
       setSelDevOut(firstOut);
       applyWebMidiBind(firstIn, firstOut, selCtrlIn);
@@ -534,6 +569,9 @@ export function App(): ReactElement {
         return false;
       }
       if (filterCfg.src_label !== "" && item.src_label !== filterCfg.src_label) {
+        return false;
+      }
+      if (filterCfg.muted_srcs.includes(item.src_label)) {
         return false;
       }
       if (filterCfg.dir === "h2d" && item.dir !== "Host -> Dev") {
@@ -866,36 +904,41 @@ export function App(): ReactElement {
           />
         ) : activeTab === "learn" ? (
           <div className="panel-grid">
-            <div className="card mode-switch-card">
-              <div className="row-gap">
-                <ActionBtn
-                  className={learnMode === "tx" ? "btn btn-primary" : "btn btn-secondary"}
-                  label="模式 A: 固件升级 / 多步通信事务学习 (标注 + 注册式学习器)"
-                  title="适用于握手问答, 擦除, 分块刷写流程"
-                  onClick={(): void => setLearnMode("tx")}
-                />
-                <ActionBtn
-                  className={learnMode === "param" ? "btn btn-primary" : "btn btn-secondary"}
-                  label="模式 B: 旋钮 / 开关 / 快照参数学习"
-                  title="适用于生成滑块和开关控制台"
-                  onClick={(): void => setLearnMode("param")}
-                />
-              </div>
-            </div>
             {learnMode === "tx" ? (
-              <TransactionWorkbench
-                wasm={wasm}
-                captureLog={filteredCaptureLog}
-                specs={specs}
-                onSaveAndOpenConsole={handleSaveAndOpenConsole}
-              />
+              <>
+                <TransactionWorkbench
+                  wasm={wasm}
+                  captureLog={filteredCaptureLog}
+                  specs={specs}
+                  onReplayWire={sendWireFrame}
+                  onSaveAndOpenConsole={handleSaveAndOpenConsole}
+                />
+                <div className="next-step-bar">
+                  <ActionBtn
+                    className="btn btn-secondary btn-xs"
+                    label="扩展: 切换到旋钮 / 开关 / 快照参数学习 ->"
+                    title="用于生成滑块与开关控制台"
+                    onClick={(): void => setLearnMode("param")}
+                  />
+                </div>
+              </>
             ) : (
-              <LearningWorkbench
-                wasm={wasm}
-                captureLog={filteredCaptureLog}
-                onReplayWire={sendWireFrame}
-                onSaveAndOpenConsole={handleSaveAndOpenConsole}
-              />
+              <>
+                <div className="row-gap">
+                  <ActionBtn
+                    className="btn btn-secondary btn-xs"
+                    label="<- 返回协议工作台 (固件升级 / 多步事务)"
+                    title="回到三栏协议学习工作台"
+                    onClick={(): void => setLearnMode("tx")}
+                  />
+                </div>
+                <LearningWorkbench
+                  wasm={wasm}
+                  captureLog={filteredCaptureLog}
+                  onReplayWire={sendWireFrame}
+                  onSaveAndOpenConsole={handleSaveAndOpenConsole}
+                />
+              </>
             )}
           </div>
         ) : activeTab === "guide" ? (
