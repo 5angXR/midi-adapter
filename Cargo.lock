@@ -7,7 +7,6 @@ name = "adapter_bridge"
 version = "0.3.4"
 dependencies = [
  "adapter_core",
- "adapter_infer",
  "adapter_router",
  "futures-util",
  "midir",

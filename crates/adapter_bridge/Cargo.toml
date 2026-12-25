@@ -9,7 +9,6 @@ workspace = true
 
 [dependencies]
 adapter_core = { path = "../adapter_core" }
-adapter_infer = { path = "../adapter_infer" }
 adapter_router = { path = "../adapter_router" }
 futures-util = { workspace = true }
 midir = { workspace = true }
