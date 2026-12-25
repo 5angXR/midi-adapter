@@ -540,3 +540,68 @@ export function inspectByteSpan(args: {
     trajectoryText,
   };
 }
+
+export interface InferredScopeResult {
+  scope: AnnotationScope;
+  reason: string;
+}
+
+/**
+ * Infers the broadest safe AnnotationScope that matches `currBytes`/`currDir`
+ * while staying within compatible frame families (preferring family prefix over
+ * redundant dir/exact_len constraints).
+ */
+export function inferMinimalScope(
+  currDir: UsbDirWire,
+  currBytes: readonly number[],
+  currFamilyScope: AnnotationScope | null,
+  allFamilyScopes: readonly { scope: AnnotationScope; dir: UsbDirWire; frame_len: number }[],
+): InferredScopeResult {
+  if (arrLen(currBytes) === 0) {
+    return { scope: makeEmptyScope(), reason: "空帧, 使用全局作用域" };
+  }
+  const currLen = arrLen(currBytes);
+  // Start from the auto-clustered family prefix when available, otherwise use up to 4-byte head.
+  const baseMatchCol =
+    currFamilyScope !== null && currFamilyScope.match_col !== null ? currFamilyScope.match_col : 0;
+  const baseMatchBytes =
+    currFamilyScope !== null && arrLen(currFamilyScope.match_bytes) > 0
+      ? currFamilyScope.match_bytes
+      : currBytes.slice(0, Math.min(4, currLen));
+
+  // Count other families whose length or direction would collide under this prefix.
+  const matchingOthers = allFamilyScopes.filter((item) => {
+    const samplePrefix = item.scope.match_bytes;
+    if (arrLen(samplePrefix) === 0 || item.scope.match_col !== baseMatchCol) {
+      return false;
+    }
+    if (arrLen(samplePrefix) < arrLen(baseMatchBytes)) {
+      return false;
+    }
+    for (let idx = 0; idx < arrLen(baseMatchBytes); idx += 1) {
+      if (samplePrefix[idx] !== baseMatchBytes[idx]) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  const oppDiffLen = matchingOthers.some(
+    (item) => item.dir !== currDir && item.frame_len !== currLen,
+  );
+  const sameDirDiffLen = matchingOthers.some(
+    (item) => item.dir === currDir && item.frame_len !== currLen,
+  );
+
+  const scope: AnnotationScope = {
+    dir: oppDiffLen ? currDir : null,
+    exact_len: sameDirDiffLen ? currLen : null,
+    match_col: baseMatchCol,
+    match_bytes: baseMatchBytes,
+  };
+  const badge = formatScopeBadge(scope);
+  if (!oppDiffLen && !sameDirDiffLen) {
+    return { scope, reason: `自动推断最小作用域: ${badge} (无需额外锁定方向或帧长)` };
+  }
+  return { scope, reason: `自动推断最小作用域: ${badge} (存在异构同前缀帧族)` };
+}

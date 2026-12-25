@@ -365,12 +365,31 @@ export interface UsbPhaseDto {
   frame_cnt: number;
 }
 
+export interface TimelineEntryDto {
+  idx: number;
+  kind: string;
+  bus: number;
+  dev_addr: number;
+  label: string;
+  start_seq: number;
+  end_seq: number;
+  start_ts_ms: number;
+  end_ts_ms: number;
+  dt_from_prev_ms: number;
+  repeat_cnt: number;
+  retry_cnt: number;
+  sample_req_hex: string;
+  sample_rep_hex: string;
+  note: string;
+}
+
 export interface FrameAssistReport {
   shared_prefix_len: number;
   opcode_col: number | null;
   phases: readonly UsbPhaseDto[];
   families: readonly FrameFamilyDto[];
   suggestions: readonly AnnotationSuggestionDto[];
+  timeline?: readonly TimelineEntryDto[];
 }
 
 export interface UserAnnotations {

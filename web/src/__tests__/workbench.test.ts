@@ -12,7 +12,12 @@ import {
   parseCaptureImportText,
 } from "../utils/captureFormat";
 import { arrLen, toJsonStr, u8Len } from "../utils/platform";
-import { inspectByteSpan, makeEmptyScope, suggestSubSplits } from "../utils/spanInspector";
+import {
+  inferMinimalScope,
+  inspectByteSpan,
+  makeEmptyScope,
+  suggestSubSplits,
+} from "../utils/spanInspector";
 import { applyStepLocks, setLockedField, unlockStepField } from "../utils/stepSync";
 
 async function loadRealWasm(): Promise<WasmClient> {
@@ -651,5 +656,68 @@ write_lens = { bit_offset = 8, bit_width = 8, signed = false, endian = "Little" 
       );
       expect(unlocked[0]?.steps[0]?.["timeout_ms"]).toBe(1000);
     }
+  });
+
+  it("infers minimal discriminating scopes without redundant dir or exact_len", () => {
+    const uniqueRes = inferMinimalScope(
+      "HostToDev",
+      [0xf0, 0x7e, 0x48, 0x04, 0x00, 0xf7],
+      { dir: "HostToDev", exact_len: 6, match_col: 0, match_bytes: [0xf0, 0x7e, 0x48, 0x04] },
+      [
+        {
+          dir: "HostToDev",
+          frame_len: 6,
+          scope: {
+            dir: "HostToDev",
+            exact_len: 6,
+            match_col: 0,
+            match_bytes: [0xf0, 0x7e, 0x48, 0x04],
+          },
+        },
+        {
+          dir: "DevToHost",
+          frame_len: 6,
+          scope: {
+            dir: "DevToHost",
+            exact_len: 6,
+            match_col: 0,
+            match_bytes: [0xf0, 0x7e, 0x48, 0x03],
+          },
+        },
+      ],
+    );
+    expect(uniqueRes.scope.dir).toBeNull();
+    expect(uniqueRes.scope.exact_len).toBeNull();
+    expect(uniqueRes.scope.match_bytes).toEqual([0xf0, 0x7e, 0x48, 0x04]);
+
+    const conflictRes = inferMinimalScope(
+      "HostToDev",
+      [0xf0, 0x7e, 0x48, 0x02, 0x00, 0xf7],
+      { dir: "HostToDev", exact_len: 6, match_col: 0, match_bytes: [0xf0, 0x7e, 0x48, 0x02] },
+      [
+        {
+          dir: "DevToHost",
+          frame_len: 10,
+          scope: {
+            dir: null,
+            exact_len: null,
+            match_col: 0,
+            match_bytes: [0xf0, 0x7e, 0x48, 0x02],
+          },
+        },
+        {
+          dir: "HostToDev",
+          frame_len: 12,
+          scope: {
+            dir: null,
+            exact_len: null,
+            match_col: 0,
+            match_bytes: [0xf0, 0x7e, 0x48, 0x02],
+          },
+        },
+      ],
+    );
+    expect(conflictRes.scope.dir).toBe("HostToDev");
+    expect(conflictRes.scope.exact_len).toBe(6);
   });
 });

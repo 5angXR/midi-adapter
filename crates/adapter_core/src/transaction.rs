@@ -193,6 +193,11 @@ pub enum TxStepSpec {
         label: StrBuf,
         settle_ms: u64,
     },
+    ExpectOnly {
+        label: StrBuf,
+        expect_mask: StrBuf,
+        timeout_ms: u64,
+    },
 }
 
 /// Concrete pre-expanded frame produced by `plan_transaction` for dry-run or execution.
@@ -399,6 +404,25 @@ pub fn plan_transaction(
                     timeout_ms: 0,
                     retries: 0,
                     wait_ms: (*settle_ms).max(1),
+                });
+            }
+            TxStepSpec::ExpectOnly {
+                label,
+                expect_mask,
+                timeout_ms,
+            } => {
+                let _ = HexMask::parse(expect_mask)?;
+                planned.push(PlannedTxFrame {
+                    idx: planned.len(),
+                    step_idx,
+                    chunk_idx: None,
+                    label: label.clone(),
+                    send_bytes: Vec::new(),
+                    expect_mask: Some(expect_mask.clone()),
+                    expected_seq: None,
+                    timeout_ms: *timeout_ms,
+                    retries: 0,
+                    wait_ms: 0,
                 });
             }
         }

@@ -40,7 +40,7 @@ import {
   writeRef,
 } from "./utils/platform";
 
-const APP_VER = "0.3.3";
+const APP_VER = "0.3.4";
 const DEFAULT_MAX_CAPTURE_FRAMES = 500_000;
 const PRESERVE_HEAD_FRAMES = 64;
 

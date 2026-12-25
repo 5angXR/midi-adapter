@@ -706,7 +706,7 @@ fn registry_learns_annotated_firmware_update_transaction_and_replays_exact_bytes
 
     let mut registry = LearnerRegistry::with_defaults();
     registry.register(Box::new(CustomTagLearner));
-    assert_eq!(registry.list_learners().len(), 4);
+    assert_eq!(registry.list_learners().len(), 5);
 
     let findings = registry.run_all(&LearnerCtx {
         frames: &frames,
@@ -789,7 +789,10 @@ fn assist_auto_suggests_header_ascii_opcode_and_echo_on_two_voclas_frames() {
             && s.annotation.role == FieldRole::Address
             && s.annotation.start_col == 9
             && s.annotation.end_col == 13
-            && s.annotation.scope.dir == Some(UsbDir::DevToHost)
+            && s.annotation.scope.match_col == Some(8)
+            && s.annotation.scope.match_bytes == vec![0x12]
+            && s.annotation.scope.dir.is_none()
+            && s.annotation.scope.exact_len.is_none()
             && s.annotation.constraint == FieldConstraint::EchoReq
     }));
 
@@ -1183,4 +1186,261 @@ fn dissect_deduplicates_nests_subfields_and_catches_real_conflicts() {
     };
     let ign_rep = dissect_capture(&frames, &ign_ann, &[]);
     assert_eq!(ign_rep.frames[0].status, FrameDissectStatus::Partial);
+}
+
+#[test]
+fn assist_solves_nibble_bulk_checksum_retry_seq_ack_nack_and_minimal_scopes() {
+    let build_chunk = |seq: u8, payload: &[u8]| -> Vec<u8> {
+        let mut f = vec![0xF0, 0x7E, 0x33, 0x04, seq & 0x7F];
+        let mut sum: u16 = 0;
+        for &b in payload {
+            let hi = b >> 4;
+            let lo = b & 0x0F;
+            f.push(hi);
+            f.push(lo);
+            sum = (sum + u16::from(hi) + u16::from(lo)) & 0xFF;
+        }
+        f.push((sum >> 4) as u8);
+        f.push((sum & 0x0F) as u8);
+        f.push(0xF7);
+        f
+    };
+    let build_meta = |total_bytes: u32, chunk_cnt: u32| -> Vec<u8> {
+        let mut f = vec![0xF0, 0x7E, 0x33, 0x02];
+        for b in total_bytes
+            .to_be_bytes()
+            .into_iter()
+            .chain(chunk_cnt.to_be_bytes())
+        {
+            f.push(b >> 4);
+            f.push(b & 0x0F);
+        }
+        f.push(0xF7);
+        f
+    };
+
+    // Synthetic dual-mode stream: normal vendor query/reply + singleton reboot + DFU transfer.
+    let mut frames: Vec<DirectedFrame> = vec![
+        DirectedFrame::with_usb(
+            1,
+            10,
+            UsbDir::HostToDev,
+            1,
+            5,
+            vec![
+                0xF0, 0x20, 0x30, 0x7F, 0x41, 0x42, 0x01, 0x2C, 0x11, 0x00, 0x01, 0xF7,
+            ],
+        ),
+        DirectedFrame::with_usb(
+            2,
+            11,
+            UsbDir::DevToHost,
+            1,
+            5,
+            vec![
+                0xF0, 0x20, 0x30, 0x7F, 0x41, 0x42, 0x01, 0x2C, 0x12, 0x00, 0x01, 0x01, 0xF7,
+            ],
+        ),
+        DirectedFrame::with_usb(
+            3,
+            12,
+            UsbDir::HostToDev,
+            1,
+            5,
+            vec![
+                0xF0, 0x20, 0x30, 0x41, 0x42, 0x00, 0x00, 0x0D, 0x99, 0x00, 0xF7,
+            ],
+        ),
+        DirectedFrame::with_usb(
+            4,
+            500,
+            UsbDir::DevToHost,
+            1,
+            6,
+            vec![
+                0xF0, 0x7E, 0x33, 0x01, b'A', b'B', b'3', b'0', b'0', 0x00, 0x00, 0x00, 0x00, 0xF7,
+            ],
+        ),
+        DirectedFrame::with_usb(5, 510, UsbDir::HostToDev, 1, 6, build_meta(96, 6)),
+    ];
+
+    let mut next_seq = 6u64;
+    let mut next_ts = 520u64;
+    // 6 chunks of 16 decoded bytes (32 nibble bytes) with one NACK/retransmission on chunk 2.
+    let seq_plan: &[(u8, u8)] = &[
+        (0, 0x7F),
+        (1, 0x7F),
+        (2, 0x7E),
+        (2, 0x7F),
+        (3, 0x7F),
+        (4, 0x7F),
+        (5, 0x7F),
+    ];
+    for &(pkt_seq, ack_byte) in seq_plan {
+        let payload: Vec<u8> = (0u8..16u8)
+            .map(|i| pkt_seq.wrapping_mul(17).wrapping_add(i))
+            .collect();
+        frames.push(DirectedFrame::with_usb(
+            next_seq,
+            next_ts,
+            UsbDir::HostToDev,
+            1,
+            6,
+            build_chunk(pkt_seq, &payload),
+        ));
+        next_seq += 1;
+        next_ts += 2;
+        frames.push(DirectedFrame::with_usb(
+            next_seq,
+            next_ts,
+            UsbDir::DevToHost,
+            1,
+            6,
+            vec![0xF0, 0x7E, 0x33, 0x03, ack_byte, 0xF7],
+        ));
+        next_seq += 1;
+        next_ts += 2;
+    }
+
+    // Identical constant end-marker frames must NOT produce a false-positive checksum.
+    for _ in 0..4 {
+        frames.push(DirectedFrame::with_usb(
+            next_seq,
+            next_ts,
+            UsbDir::HostToDev,
+            1,
+            6,
+            vec![0xF0, 0x7E, 0x33, 0x05, 0x7B, 0xF7],
+        ));
+        next_seq += 1;
+        next_ts += 2;
+    }
+
+    // Echoed session select H->D and D->H sharing the exact same minimal dir-agnostic scope.
+    frames.push(DirectedFrame::with_usb(
+        next_seq,
+        next_ts,
+        UsbDir::HostToDev,
+        1,
+        6,
+        vec![0xF0, 0x7E, 0x33, 0x7F, 0x00, 0xF7],
+    ));
+    frames.push(DirectedFrame::with_usb(
+        next_seq + 1,
+        next_ts + 1,
+        UsbDir::DevToHost,
+        1,
+        6,
+        vec![0xF0, 0x7E, 0x33, 0x7F, 0x00, 0xF7],
+    ));
+
+    let report = inspect_frames(&frames, &UserAnnotations::default());
+    // Normal header with singleton outlier still keeps opcode_col = 8 (`0x11` / `0x12`).
+    assert!(report.suggestions.iter().any(|s| {
+        s.annotation.role == FieldRole::Header
+            && s.annotation.start_col == 1
+            && s.annotation.end_col == 8
+    }));
+    // Bulk nibble ModSum checksum solved after varying SeqCtr byte.
+    assert!(report.suggestions.iter().any(|s| {
+        s.annotation.role == FieldRole::Checksum
+            && s.annotation.codec == FieldCodec::NibbleBe
+            && s.annotation.start_col == 37
+            && s.annotation.end_col == 39
+            && s.annotation.scope.dir.is_none()
+            && s.annotation.scope.exact_len.is_none()
+    }));
+    // Resilient SeqCtr survives retransmission on chunk 2.
+    assert!(report.suggestions.iter().any(|s| {
+        s.annotation.role == FieldRole::SeqCtr
+            && s.annotation.start_col == 4
+            && s.annotation.end_col == 5
+            && s.reason.contains("1 次重传")
+    }));
+    // ACK/NACK flow byte correlated from retry behavior.
+    assert!(report.suggestions.iter().any(|s| {
+        s.annotation.role == FieldRole::StatusAck
+            && s.annotation.start_col == 4
+            && s.reason.contains("ACK=0x7F")
+            && s.reason.contains("NACK=0x7E")
+    }));
+    // Body ASCII and zero padding detected inside info reply.
+    assert!(report.suggestions.iter().any(|s| {
+        s.layer == SuggestionLayer::Detail
+            && s.annotation.role == FieldRole::ModelId
+            && s.annotation.codec == FieldCodec::Ascii
+            && s.reason.contains("AB300")
+    }));
+    assert!(report.suggestions.iter().any(|s| {
+        s.layer == SuggestionLayer::Detail && s.annotation.role == FieldRole::Padding
+    }));
+    // Constant end-marker (0x05) has NO false-positive checksum.
+    assert!(!report.suggestions.iter().any(|s| {
+        s.annotation.role == FieldRole::Checksum
+            && s.annotation.scope.match_bytes == vec![0xF0, 0x7E, 0x33, 0x05]
+    }));
+    // Cross-family metadata correlation links control frame total size & chunk count.
+    assert!(report.suggestions.iter().any(|s| {
+        s.annotation.role == FieldRole::Len && s.annotation.label == "数据总字节数"
+    }));
+    assert!(
+        report.suggestions.iter().any(|s| {
+            s.annotation.role == FieldRole::Len && s.annotation.label == "分块数量"
+        })
+    );
+    // Echoed 0x7F opcode deduplicated into a single dir-agnostic primary suggestion.
+    let op7f_cnt = report
+        .suggestions
+        .iter()
+        .filter(|s| {
+            s.layer == SuggestionLayer::Primary
+                && s.annotation.scope.match_bytes == vec![0xF0, 0x7E, 0x33, 0x7F]
+                && s.annotation.start_col == 4
+        })
+        .fold(0usize, |acc, _| acc + 1);
+    assert_eq!(op7f_cnt, 1);
+
+    // Timeline summarizes USB reconnect, unsolicited device_notify, folded chunk_run with retry.
+    assert!(report.timeline.iter().any(|t| t.kind == "usb_reconnect"));
+    assert!(
+        report
+            .timeline
+            .iter()
+            .any(|t| t.kind == "unsolicited" && t.note.contains("AB300"))
+    );
+    assert!(
+        report
+            .timeline
+            .iter()
+            .any(|t| t.kind == "chunk_run" && t.repeat_cnt == 6 && t.retry_cnt == 1)
+    );
+
+    // Registry now retains repeated non-chunk commands (0x05, 0x7F, 0x02) as handshake_pair
+    // and captures unsolicited D->H info (0x01) as device_notify.
+    let primary_ann = UserAnnotations {
+        fields: report
+            .suggestions
+            .iter()
+            .filter(|s| s.layer == SuggestionLayer::Primary)
+            .map(|s| s.annotation.clone())
+            .collect(),
+    };
+    let findings = LearnerRegistry::with_defaults().run_all(&LearnerCtx {
+        frames: &frames,
+        annotations: &primary_ann,
+    });
+    assert!(findings.iter().any(|f| f.kind == "device_notify"));
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.kind == "chunk_stream")
+            .fold(0usize, |acc, _| acc + 1),
+        1
+    );
+    assert!(findings.iter().any(|f| {
+        f.kind == "handshake_pair"
+            && f.steps.iter().any(|st| {
+                matches!(st, adapter_core::TxStepSpec::SendAndExpect { send_hex, .. } if send_hex.starts_with("F0 7E 33 05"))
+            })
+    }));
 }

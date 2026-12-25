@@ -15,7 +15,7 @@ pub mod solver;
 
 pub use assist::{
     AnnotationSuggestionDto, ColBehaviorDto, ColBehaviorKind, FrameAssistReport, FrameFamilyDto,
-    SuggestionLayer, UsbPhaseDto, build_usb_phases, inspect_frames,
+    SuggestionLayer, TimelineEntryDto, UsbPhaseDto, build_usb_phases, inspect_frames,
 };
 pub use baseline::{
     BackgroundMask, FrameCluster, TimestampedFrame, cluster_active_frames, learn_quiet_mask,
@@ -32,6 +32,7 @@ pub use profile::{ColProfile, ColRole, profile_cluster};
 pub use registry::{
     AnnotationScope, BitSlice, ChunkStreamLearner, DirectedFrame, FieldAnnotation, FieldCodec,
     FieldConstraint, FieldRole, HandshakePairLearner, LearnerCtx, LearnerFinding, LearnerRegistry,
-    ProtocolLearner, UsbReconnectLearner, UserAnnotations, synthesize_tx_spec,
+    ProtocolLearner, UnsolicitedNotifyLearner, UsbReconnectLearner, UserAnnotations,
+    synthesize_tx_spec,
 };
 pub use solver::{SolvedIntegrity, solve_integrity};

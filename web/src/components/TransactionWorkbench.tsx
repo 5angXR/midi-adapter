@@ -38,6 +38,7 @@ import {
 import type { SuggestedSubSplit } from "../utils/spanInspector";
 import {
   formatScopeBadge,
+  inferMinimalScope,
   makeEmptyScope,
   sameBitSlice,
   sameScope,
@@ -61,6 +62,21 @@ function toDirectedFrames(entries: readonly CapturedLogEntry[]): readonly Direct
   }));
 }
 
+function frameFingerprint(entry: CapturedLogEntry): string {
+  const b = entry.bytes;
+  const len = arrLen(b);
+  const b0 = len > 0 ? (b[0] ?? 0) : 0;
+  const b1 = len > 1 ? (b[1] ?? 0) : 0;
+  const b2 = len > 2 ? (b[2] ?? 0) : 0;
+  const b3 = len > 3 ? (b[3] ?? 0) : 0;
+  return `${entry.dir}|${entry.bus}|${entry.dev_addr}|${len}|${b0}_${b1}_${b2}_${b3}`;
+}
+
+/**
+ * Structure-aware stratified sampling for large captures: preserves rare control
+ * frames (and ±2 transition neighbor windows) so mid-stream mode switches, section
+ * markers, and NACKs are never lost in a sea of bulk data packets.
+ */
 function sampleForWork(
   entries: readonly CapturedLogEntry[],
   maxCnt: number,
@@ -69,19 +85,107 @@ function sampleForWork(
   if (total <= maxCnt) {
     return entries;
   }
-  const headKeep = Math.floor(maxCnt * 0.375);
-  const tailKeep = Math.floor(maxCnt * 0.25);
-  const midKeep = maxCnt - headKeep - tailKeep;
-  const midSpan = total - headKeep - tailKeep;
-  const out: CapturedLogEntry[] = [...entries.slice(0, headKeep)];
-  for (let idx = 0; idx < midKeep; idx += 1) {
-    const pick = headKeep + Math.floor((idx * midSpan) / midKeep);
-    const item = entries[pick];
-    if (item !== undefined) {
-      out.push(item);
+  const fpCnts = new Map<string, number>();
+  const fps: string[] = [];
+  for (let idx = 0; idx < total; idx += 1) {
+    const entry = entries[idx];
+    if (entry === undefined) {
+      fps.push("");
+      continue;
+    }
+    const fp = frameFingerprint(entry);
+    fps.push(fp);
+    fpCnts.set(fp, (fpCnts.get(fp) ?? 0) + 1);
+  }
+
+  const picked = new Uint8Array(total);
+  const rareKeepCap = 12;
+  const rareSeen = new Map<string, number>();
+  let pickedCnt = 0;
+
+  // 1. Keep rare fingerprints (<= 64 occurrences total) plus transition neighbor windows.
+  for (let idx = 0; idx < total && pickedCnt < maxCnt; idx += 1) {
+    const fp = fps[idx] ?? "";
+    const cnt = fpCnts.get(fp) ?? 0;
+    if (cnt > 0 && cnt <= 64) {
+      const seen = rareSeen.get(fp) ?? 0;
+      if (seen < rareKeepCap) {
+        rareSeen.set(fp, seen + 1);
+        const wStart = Math.max(0, idx - 2);
+        const wEnd = Math.min(total - 1, idx + 2);
+        for (let k = wStart; k <= wEnd && pickedCnt < maxCnt; k += 1) {
+          if (picked[k] === 0) {
+            picked[k] = 1;
+            pickedCnt += 1;
+          }
+        }
+      }
     }
   }
-  out.push(...entries.slice(total - tailKeep));
+
+  // 2. Also capture the first occurrence of every distinct byte-4 transition (e.g. ACK 0x7F -> NACK 0x7E).
+  const val4Seen = new Set<string>();
+  for (let idx = 0; idx < total && pickedCnt < maxCnt; idx += 1) {
+    const entry = entries[idx];
+    if (entry === undefined || arrLen(entry.bytes) < 5) {
+      continue;
+    }
+    if (arrLen(entry.bytes) > 16) {
+      continue;
+    }
+    const key = `${fps[idx] ?? ""}|${entry.bytes[4] ?? 0}`;
+    if (!val4Seen.has(key)) {
+      val4Seen.add(key);
+      const wStart = Math.max(0, idx - 2);
+      const wEnd = Math.min(total - 1, idx + 4);
+      for (let k = wStart; k <= wEnd && pickedCnt < maxCnt; k += 1) {
+        if (picked[k] === 0) {
+          picked[k] = 1;
+          pickedCnt += 1;
+        }
+      }
+    }
+  }
+
+  // 3. Keep contiguous head and tail anchors so bulk sequence/ACK chains stay intact.
+  const remaining = maxCnt - pickedCnt;
+  if (remaining > 0) {
+    const headKeep = Math.min(total, Math.floor(remaining * 0.45));
+    for (let idx = 0; idx < headKeep && pickedCnt < maxCnt; idx += 1) {
+      if (picked[idx] === 0) {
+        picked[idx] = 1;
+        pickedCnt += 1;
+      }
+    }
+    const tailKeep = Math.min(total, Math.floor(remaining * 0.2));
+    for (let idx = Math.max(0, total - tailKeep); idx < total && pickedCnt < maxCnt; idx += 1) {
+      if (picked[idx] === 0) {
+        picked[idx] = 1;
+        pickedCnt += 1;
+      }
+    }
+    const midBudget = maxCnt - pickedCnt;
+    if (midBudget > 0) {
+      const stride = total / midBudget;
+      for (let step = 0; step < midBudget; step += 1) {
+        const idx = Math.min(total - 1, Math.floor(step * stride));
+        if (picked[idx] === 0) {
+          picked[idx] = 1;
+          pickedCnt += 1;
+        }
+      }
+    }
+  }
+
+  const out: CapturedLogEntry[] = [];
+  for (let idx = 0; idx < total; idx += 1) {
+    if (picked[idx] === 1) {
+      const item = entries[idx];
+      if (item !== undefined) {
+        out.push(item);
+      }
+    }
+  }
   return out;
 }
 
@@ -174,7 +278,7 @@ export function TransactionWorkbench(props: {
   const [sampleIdx, setSampleIdx] = useState<number>(0);
   const [framePage, setFramePage] = useState<number>(0);
   const [onlyUnexplained, setOnlyUnexplained] = useState<boolean>(false);
-  const [inspectorTab, setInspectorTab] = useState<"field" | "step">("field");
+  const [inspectorTab, setInspectorTab] = useState<"field" | "step" | "timeline">("field");
   const [selectedFindingIdx, setSelectedFindingIdx] = useState<number | null>(null);
   const [showPresetDrawer, setShowPresetDrawer] = useState<boolean>(false);
   const [showExportDrawer, setShowExportDrawer] = useState<boolean>(false);
@@ -347,6 +451,41 @@ export function TransactionWorkbench(props: {
       match_col: isNumNaN(parsedCol) || parsedCol < 0 ? null : parsedCol,
       match_bytes: matchBytes,
     };
+  };
+
+  const customMatchHexErr = useMemo((): string => {
+    if (scopeMode !== "custom_scope" || customMatchHex.trim() === "") {
+      return "";
+    }
+    try {
+      const parsed = hexToBytes(customMatchHex);
+      if (arrLen(Array.from(parsed)) === 0) {
+        return "未解析出有效字节";
+      }
+      return "";
+    } catch (err) {
+      return errToText(err);
+    }
+  }, [scopeMode, customMatchHex]);
+
+  const handleAutoInferScope = (): void => {
+    const res = inferMinimalScope(
+      currDir,
+      currBytes,
+      currFamily !== null ? currFamily.scope : null,
+      (report !== null ? report.families : []).map((fam) => ({
+        scope: fam.scope,
+        dir: fam.dir,
+        frame_len: fam.frame_len,
+      })),
+    );
+    const sc = res.scope;
+    setScopeMode("custom_scope");
+    setCustomDir(sc.dir === "HostToDev" ? "h2d" : sc.dir === "DevToHost" ? "d2h" : "any");
+    setCustomLenStr(sc.exact_len === null ? "" : `${sc.exact_len}`);
+    setCustomMatchColStr(sc.match_col === null ? "" : `${sc.match_col}`);
+    setCustomMatchHex(sc.match_bytes.map((b) => toHexByte(b)).join(" "));
+    setStatusMsg(res.reason);
   };
 
   const buildConstraint = (): FieldConstraint => {
@@ -918,6 +1057,7 @@ export function TransactionWorkbench(props: {
         <StepAndFieldInspector
           inspectorTab={inspectorTab}
           onTabChange={setInspectorTab}
+          timeline={report !== null ? (report.timeline ?? []) : []}
           editingKey={editingKey}
           annStartStr={annStartStr}
           annEndStr={annEndStr}
@@ -933,6 +1073,8 @@ export function TransactionWorkbench(props: {
           customLenStr={customLenStr}
           customMatchColStr={customMatchColStr}
           customMatchHex={customMatchHex}
+          customMatchHexErr={customMatchHexErr}
+          onAutoInferScope={handleAutoInferScope}
           useBitSlice={useBitSlice}
           bitOffsetStr={bitOffsetStr}
           bitWidthStr={bitWidthStr}

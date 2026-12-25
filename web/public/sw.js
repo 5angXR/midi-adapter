@@ -1,4 +1,4 @@
-const CACHE_NAME = "midi-adapter-pwa-v0.3.3";
+const CACHE_NAME = "midi-adapter-pwa-v0.3.4";
 const PRECACHE_URLS = ["./", "./index.html", "./adapter_wasm.wasm", "./manifest.webmanifest", "./icon.svg"];
 
 self.addEventListener("install", (evt) => {

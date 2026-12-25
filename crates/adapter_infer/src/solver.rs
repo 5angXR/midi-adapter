@@ -115,17 +115,36 @@ pub fn solve_integrity(frames: &[Vec<u8>]) -> Result<SolvedIntegrity, InferError
     if frame_len < 4 || frames.iter().any(|frame| frame.len() != frame_len) {
         return Err(InferError::InsufficientSamples);
     }
-    let max_start = common_prefix_len(frames).min(frame_len - 2);
+    let sample = sample_diverse_frames(frames, 24);
+    // Reject identical/zero-variance clusters so tuned `init` values never fabricate checksums.
+    if sample.iter().all(|f| f == &sample[0]) {
+        return Err(InferError::InsufficientSamples);
+    }
+    let max_start = common_prefix_len(&sample).min(frame_len - 2);
 
-    // Phase A: fast search for 1-byte ModSum / BitXor before trailing F7.
-    if let Some(solved) = search_simple_checksums(frames, frame_len, max_start) {
+    // Phase A: fast search for 1-byte U7 and 2-byte nibble ModSum / BitXor before trailing F7.
+    if let Some(solved) = search_simple_checksums(frames, &sample, frame_len, max_start) {
         return Ok(solved);
     }
     // Phase B: exact GF(2) differential polynomial-GCD solver for PolyCrc.
-    if let Some(solved) = search_poly_crc(frames, frame_len, max_start) {
+    if let Some(solved) = search_poly_crc(&sample, frames, frame_len, max_start) {
         return Ok(solved);
     }
     Err(InferError::NoIntegritySolution)
+}
+
+fn sample_diverse_frames(frames: &[Vec<u8>], limit: usize) -> Vec<Vec<u8>> {
+    if frames.len() <= limit {
+        return frames.to_vec();
+    }
+    let mut out = Vec::with_capacity(limit);
+    let step = frames.len() / limit;
+    let mut idx = 0usize;
+    while out.len() < limit && idx < frames.len() {
+        out.push(frames[idx].clone());
+        idx += step.max(1);
+    }
+    out
 }
 
 fn common_prefix_len(frames: &[Vec<u8>]) -> usize {
@@ -142,36 +161,99 @@ fn common_prefix_len(frames: &[Vec<u8>]) -> usize {
     len
 }
 
+fn build_start_candidates(max_start: usize, target_start: usize) -> Vec<usize> {
+    let limit = target_start.saturating_sub(1);
+    let mut out = Vec::new();
+    // Try full interior start (1) first so CRC covers static header bytes on unseen frames,
+    // then prefix boundary down, then skip up to 4 dynamic header columns (seq/len).
+    if 1 <= limit {
+        out.push(1);
+    }
+    for start in (1..=max_start.min(limit)).rev() {
+        if !out.contains(&start) {
+            out.push(start);
+        }
+    }
+    let extra_end = max_start.saturating_add(4).min(limit);
+    for start in max_start.saturating_add(1)..=extra_end {
+        if !out.contains(&start) {
+            out.push(start);
+        }
+    }
+    out
+}
+
 fn search_simple_checksums(
-    frames: &[Vec<u8>],
+    full_frames: &[Vec<u8>],
+    sample: &[Vec<u8>],
     frame_len: usize,
     max_start: usize,
 ) -> Option<SolvedIntegrity> {
-    let target_start = frame_len - 2;
-    let target_span = FrameSpan {
-        start_from_head: target_start,
-        end_from_tail: 1,
-    };
-    let targets: Vec<u32> = frames
-        .iter()
-        .map(|frame| u32::from(frame[target_start]))
-        .collect();
-
-    for start in (1..=max_start.min(target_start.saturating_sub(1))).rev() {
-        let input_span = FrameSpan {
-            start_from_head: start,
-            end_from_tail: frame_len - target_start,
+    // 1. 1-byte U7Be checksum before trailing F7 (mod 128).
+    let target_start_1 = frame_len - 2;
+    if target_start_1 > 1 {
+        let target_span = FrameSpan {
+            start_from_head: target_start_1,
+            end_from_tail: 1,
         };
-        let end = target_start;
-        for twos in [true, false] {
-            for init in 0u16..128u16 {
-                let alg = IntegrityAlgebra::ModSum {
-                    modulus: 128,
+        let sample_targets: Vec<u32> = sample
+            .iter()
+            .map(|frame| u32::from(frame[target_start_1]))
+            .collect();
+        let starts = build_start_candidates(max_start, target_start_1);
+
+        for start in starts {
+            let input_span = FrameSpan {
+                start_from_head: start,
+                end_from_tail: frame_len - target_start_1,
+            };
+            let end = target_start_1;
+            for twos in [true, false] {
+                for init in 0u16..128u16 {
+                    let alg = IntegrityAlgebra::ModSum {
+                        modulus: 128,
+                        init,
+                        twos_complement: twos,
+                        out_mask: 0x7F,
+                    };
+                    if all_match(sample, start..end, alg, &sample_targets)
+                        && verify_full_codec(
+                            full_frames,
+                            start..end,
+                            target_start_1,
+                            1,
+                            IntegrityCodec::U7Be,
+                            alg,
+                        )
+                    {
+                        return Some(SolvedIntegrity {
+                            spec: IntegritySpec {
+                                domain: IntegrityDomain::Wire,
+                                input_span,
+                                target_span,
+                                codec: IntegrityCodec::U7Be,
+                                alg,
+                            },
+                            is_canonical_crc: false,
+                        });
+                    }
+                }
+            }
+            for init in 0u8..128u8 {
+                let alg = IntegrityAlgebra::BitXor {
                     init,
-                    twos_complement: twos,
                     out_mask: 0x7F,
                 };
-                if all_match(frames, start..end, alg, &targets) {
+                if all_match(sample, start..end, alg, &sample_targets)
+                    && verify_full_codec(
+                        full_frames,
+                        start..end,
+                        target_start_1,
+                        1,
+                        IntegrityCodec::U7Be,
+                        alg,
+                    )
+                {
                     return Some(SolvedIntegrity {
                         spec: IntegritySpec {
                             domain: IntegrityDomain::Wire,
@@ -185,30 +267,93 @@ fn search_simple_checksums(
                 }
             }
         }
-        for init in 0u8..128u8 {
-            let alg = IntegrityAlgebra::BitXor {
-                init,
-                out_mask: 0x7F,
+    }
+
+    // 2. 2-byte Nibble-encoded 8-bit checksum (mod 256 / BitXor) before trailing F7.
+    if frame_len > 5 {
+        let target_start_2 = frame_len - 3;
+        let target_span = FrameSpan {
+            start_from_head: target_start_2,
+            end_from_tail: 1,
+        };
+        let starts = build_start_candidates(max_start, target_start_2);
+        for codec in [IntegrityCodec::NibbleBe, IntegrityCodec::NibbleLe] {
+            let Some(sample_targets) = decode_targets(sample, target_start_2, 2, codec) else {
+                continue;
             };
-            if all_match(frames, start..end, alg, &targets) {
-                return Some(SolvedIntegrity {
-                    spec: IntegritySpec {
-                        domain: IntegrityDomain::Wire,
-                        input_span,
-                        target_span,
-                        codec: IntegrityCodec::U7Be,
-                        alg,
+            for &start in &starts {
+                let input_span = FrameSpan {
+                    start_from_head: start,
+                    end_from_tail: frame_len - target_start_2,
+                };
+                let end = target_start_2;
+                let algs = [
+                    IntegrityAlgebra::ModSum {
+                        modulus: 256,
+                        init: 0,
+                        twos_complement: false,
+                        out_mask: 0xFF,
                     },
-                    is_canonical_crc: false,
-                });
+                    IntegrityAlgebra::ModSum {
+                        modulus: 256,
+                        init: 0,
+                        twos_complement: true,
+                        out_mask: 0xFF,
+                    },
+                    IntegrityAlgebra::BitXor {
+                        init: 0,
+                        out_mask: 0xFF,
+                    },
+                ];
+                for alg in algs {
+                    if all_match(sample, start..end, alg, &sample_targets)
+                        && verify_full_codec(full_frames, start..end, target_start_2, 2, codec, alg)
+                    {
+                        return Some(SolvedIntegrity {
+                            spec: IntegritySpec {
+                                domain: IntegrityDomain::Wire,
+                                input_span,
+                                target_span,
+                                codec,
+                                alg,
+                            },
+                            is_canonical_crc: false,
+                        });
+                    }
+                }
             }
         }
     }
     None
 }
 
-fn search_poly_crc(
+fn verify_full_codec(
     frames: &[Vec<u8>],
+    range: core::ops::Range<usize>,
+    target_start: usize,
+    ck_len: usize,
+    codec: IntegrityCodec,
+    alg: IntegrityAlgebra,
+) -> bool {
+    for frame in frames {
+        let Ok(expected) =
+            decode_integrity_bytes(&frame[target_start..target_start + ck_len], codec)
+        else {
+            return false;
+        };
+        let Ok(actual) = eval_integrity(alg, &frame[range.clone()]) else {
+            return false;
+        };
+        if actual != expected {
+            return false;
+        }
+    }
+    true
+}
+
+fn search_poly_crc(
+    sample: &[Vec<u8>],
+    full_frames: &[Vec<u8>],
     frame_len: usize,
     max_start: usize,
 ) -> Option<SolvedIntegrity> {
@@ -230,22 +375,24 @@ fn search_poly_crc(
             continue;
         }
         for &codec in codecs {
-            let Some(targets) = decode_targets(frames, target_start, ck_len, codec) else {
+            let Some(targets) = decode_targets(sample, target_start, ck_len, codec) else {
                 continue;
             };
             let mask = (1u32 << width_bits) - 1;
             if targets.iter().any(|&val| val > mask) {
                 continue;
             }
-            if let Some(solved) = try_crc_candidates(
-                frames,
+            if let Some(solved) = try_crc_candidates(&CrcSearchCtx {
+                sample,
+                full_frames,
                 frame_len,
                 max_start,
                 target_start,
+                ck_len,
                 width_bits,
                 codec,
-                &targets,
-            ) {
+                targets: &targets,
+            }) {
                 return Some(solved);
             }
         }
@@ -267,73 +414,77 @@ fn decode_targets(
     Some(out)
 }
 
-fn try_crc_candidates(
-    frames: &[Vec<u8>],
+struct CrcSearchCtx<'a> {
+    sample: &'a [Vec<u8>],
+    full_frames: &'a [Vec<u8>],
     frame_len: usize,
     max_start: usize,
     target_start: usize,
+    ck_len: usize,
     width_bits: u8,
     codec: IntegrityCodec,
-    targets: &[u32],
-) -> Option<SolvedIntegrity> {
+    targets: &'a [u32],
+}
+
+fn try_crc_candidates(ctx: &CrcSearchCtx<'_>) -> Option<SolvedIntegrity> {
     let target_span = FrameSpan {
-        start_from_head: target_start,
+        start_from_head: ctx.target_start,
         end_from_tail: 1,
     };
-    let end = target_start;
-    let max_in_start = max_start.min(end.saturating_sub(1));
-    let mut start_cands = Vec::new();
-    for s in [1usize, max_in_start] {
-        if s <= max_in_start && !start_cands.contains(&s) {
-            start_cands.push(s);
-        }
-    }
-    for s in (1..=max_in_start).rev() {
-        if !start_cands.contains(&s) {
-            start_cands.push(s);
-        }
-    }
+    let end = ctx.target_start;
+    let start_cands = build_start_candidates(ctx.max_start, ctx.target_start);
 
-    // Prefer narrower starts (payload-only) before wider starts (header+payload) only if
-    // wider start does not explain additional varying columns; here all varying columns lie
-    // after max_in_start, so try 1..=max_in_start and exact prefix start cleanly.
     for start in start_cands {
         let input_span = FrameSpan {
             start_from_head: start,
-            end_from_tail: frame_len - target_start,
+            end_from_tail: ctx.frame_len - ctx.target_start,
         };
         for in_bits in [7u8, 8u8] {
             for reflect in [false, true] {
-                if let Some(poly) =
-                    solve_poly_gcd(frames, start..end, width_bits, in_bits, reflect, targets)
-                {
+                if let Some(poly) = solve_poly_gcd(
+                    ctx.sample,
+                    start..end,
+                    ctx.width_bits,
+                    in_bits,
+                    reflect,
+                    ctx.targets,
+                ) {
                     let alg_zero = IntegrityAlgebra::PolyCrc {
-                        width_bits,
+                        width_bits: ctx.width_bits,
                         in_bits_per_byte: in_bits,
                         poly,
                         init: 0,
                         xor_out: 0,
                         reflect,
                     };
-                    let Ok(base_crc) = eval_integrity(alg_zero, &frames[0][start..end]) else {
+                    let Ok(base_crc) = eval_integrity(alg_zero, &ctx.sample[0][start..end]) else {
                         continue;
                     };
-                    let xor_out = base_crc ^ targets[0];
+                    let xor_out = base_crc ^ ctx.targets[0];
                     let alg = IntegrityAlgebra::PolyCrc {
-                        width_bits,
+                        width_bits: ctx.width_bits,
                         in_bits_per_byte: in_bits,
                         poly,
                         init: 0,
                         xor_out,
                         reflect,
                     };
-                    if all_match(frames, start..end, alg, targets) {
+                    if all_match(ctx.sample, start..end, alg, ctx.targets)
+                        && verify_full_codec(
+                            ctx.full_frames,
+                            start..end,
+                            ctx.target_start,
+                            ctx.ck_len,
+                            ctx.codec,
+                            alg,
+                        )
+                    {
                         return Some(SolvedIntegrity {
                             spec: IntegritySpec {
                                 domain: IntegrityDomain::Wire,
                                 input_span,
                                 target_span,
-                                codec,
+                                codec: ctx.codec,
                                 alg,
                             },
                             is_canonical_crc: true,

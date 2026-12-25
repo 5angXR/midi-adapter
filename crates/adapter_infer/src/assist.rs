@@ -4,7 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
-use adapter_core::{Endian, IntegrityAlgebra, UsbDir, WireIntCodec, read_wire_int};
+use adapter_core::{Endian, IntegrityAlgebra, IntegrityCodec, UsbDir, WireIntCodec, read_wire_int};
 
 use crate::registry::{
     AnnotationScope, DirectedFrame, FieldAnnotation, FieldCodec, FieldConstraint, FieldRole,
@@ -87,6 +87,26 @@ pub struct UsbPhaseDto {
     pub frame_cnt: usize,
 }
 
+/// Folded chronological communication step summarizing protocol ordering across a capture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineEntryDto {
+    pub idx: usize,
+    pub kind: StrBuf,
+    pub bus: u16,
+    pub dev_addr: u16,
+    pub label: StrBuf,
+    pub start_seq: u64,
+    pub end_seq: u64,
+    pub start_ts_ms: u64,
+    pub end_ts_ms: u64,
+    pub dt_from_prev_ms: u64,
+    pub repeat_cnt: usize,
+    pub retry_cnt: usize,
+    pub sample_req_hex: StrBuf,
+    pub sample_rep_hex: StrBuf,
+    pub note: StrBuf,
+}
+
 /// Full structural assistance report returned to the browser workbench.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrameAssistReport {
@@ -95,6 +115,8 @@ pub struct FrameAssistReport {
     pub phases: Vec<UsbPhaseDto>,
     pub families: Vec<FrameFamilyDto>,
     pub suggestions: Vec<AnnotationSuggestionDto>,
+    #[serde(default)]
+    pub timeline: Vec<TimelineEntryDto>,
 }
 
 struct HeaderGroup {
@@ -204,6 +226,7 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
             phases,
             families: build_non_sysex_families(frames),
             suggestions: Vec::new(),
+            timeline: Vec::new(),
         };
     }
 
@@ -358,6 +381,29 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
                     reason: format!("帧头列 [{s}..{e}) 为连续可打印 ASCII 字符 \"{text}\""),
                     annotation: detail_ann,
                 });
+                // Check for a trailing 2-byte non-zero model/version integer right after the ASCII tag.
+                if e + 2 <= grp.prefix_len && (first_frame[e] != 0 || first_frame[e + 1] != 0) {
+                    let val_be = u16::from_be_bytes([first_frame[e], first_frame[e + 1]]);
+                    let mut num_ann = FieldAnnotation::simple(
+                        e,
+                        e + 2,
+                        FieldRole::ModelId,
+                        &format!("编号 {val_be}"),
+                    );
+                    num_ann.codec = FieldCodec::U16Be;
+                    num_ann.scope = grp_scope.clone();
+                    suggestions.push(AnnotationSuggestionDto {
+                        id: format!("{id_prefix}-hdrnum-{run_idx}"),
+                        layer: SuggestionLayer::Detail,
+                        family_id: None,
+                        confidence: 0.78,
+                        reason: format!(
+                            "紧随 ASCII 标识后的 2B 大端整数: 列 [{e}..{}) = {val_be} (0x{val_be:04X})",
+                            e + 2
+                        ),
+                        annotation: num_ann,
+                    });
+                }
             }
         }
 
@@ -389,9 +435,9 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
         }
     }
 
-    let mut seq_cols_by_bucket: Vec<Option<usize>> = vec![None; buckets.len()];
+    let mut seq_cols_by_bucket: Vec<Option<SeqColHit>> = vec![None; buckets.len()];
 
-    // First pass: detect SeqCtr columns for HostToDev chunk streams so DevToHost ACKs can link.
+    // First pass: detect SeqCtr columns for HostToDev chunk streams (resilient to retries/resets).
     for (bi, bucket) in buckets.iter().enumerate() {
         if bucket.key.dir == UsbDir::HostToDev && bucket.key.is_sysex && bucket.indices.len() >= 3 {
             let grp = &hdr_groups[bucket.key.hdr_grp];
@@ -402,8 +448,8 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
                 .map(|&i| frames[i].bytes.clone())
                 .collect();
             let end_col = bucket.key.frame_len.saturating_sub(1);
-            if let Some((col, _)) = detect_inc_seq_col(&fam_frames, body_start, end_col) {
-                seq_cols_by_bucket[bi] = Some(col);
+            if let Some(hit) = detect_inc_seq_col(&fam_frames, body_start, end_col) {
+                seq_cols_by_bucket[bi] = Some(hit);
             }
         }
     }
@@ -423,28 +469,8 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
         let paired_idx = paired_map[bi];
         let paired_family_id = paired_idx.map(|pi| buckets[pi].id.clone());
         let paired_sample = paired_idx.map(|pi| frames[buckets[pi].indices[0]].bytes.clone());
-        let scope = if is_multi_hdr && bucket.key.is_sysex {
-            let match_end = opcode_col
-                .map_or(grp_prefix_len, |c| c + 1)
-                .min(bucket.key.frame_len);
-            AnnotationScope {
-                dir: Some(bucket.key.dir),
-                exact_len: Some(bucket.key.frame_len),
-                match_col: Some(0),
-                match_bytes: fam_frames[0][..match_end].to_vec(),
-            }
-        } else {
-            AnnotationScope {
-                dir: Some(bucket.key.dir),
-                exact_len: Some(bucket.key.frame_len),
-                match_col: if bucket.key.op_byte.is_some() {
-                    opcode_col
-                } else {
-                    None
-                },
-                match_bytes: bucket.key.op_byte.map_or_else(Vec::new, |b| vec![b]),
-            }
-        };
+        let scope = infer_minimal_scope(bucket, grp, is_multi_hdr, &fam_frames[0], &buckets);
+        let scope_note = format_scope_note(&scope);
 
         let mut col_behaviors =
             init_col_behaviors(&fam_frames, grp_prefix_len, opcode_col, bucket.key.is_sysex);
@@ -469,30 +495,39 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
                         IntegrityAlgebra::BitXor { .. } => "BitXor",
                         IntegrityAlgebra::PolyCrc { .. } => "PolyCrc",
                     };
+                    let ck_codec = map_integrity_codec(solved.spec.codec);
                     let mut ck_ann = FieldAnnotation::simple(cs, ce, FieldRole::Checksum, "校验和");
+                    ck_ann.codec = ck_codec;
                     ck_ann.scope = scope.clone();
+                    let in_s = solved.spec.input_span.start_from_head;
+                    let in_e = bucket
+                        .key
+                        .frame_len
+                        .saturating_sub(solved.spec.input_span.end_from_tail);
                     suggestions.push(AnnotationSuggestionDto {
                         id: format!("{}-ck", bucket.id),
                         layer: SuggestionLayer::Primary,
                         family_id: Some(bucket.id.clone()),
                         confidence: 0.97,
-                        reason: format!("自动求解成功: {alg_name} 校验区间 [{cs}..{ce})"),
+                        reason: format!(
+                            "自动求解成功: {alg_name} ({ck_codec:?}) 覆盖 [{in_s}..{in_e}) -> [{cs}..{ce}){scope_note}"
+                        ),
                         annotation: ck_ann,
                     });
                     for col in cs..ce {
                         covered[col] = true;
                         col_behaviors[col].kind = ColBehaviorKind::Checksum;
-                        col_behaviors[col].hint = format!("校验和 ({alg_name})");
+                        col_behaviors[col].hint = format!("校验和 ({alg_name}/{ck_codec:?})");
                     }
                     data_end = cs;
                 }
             }
 
-            // 2. Multi-frame SeqCtr (+1 mod 128/256) or ACK echoed $seq.
+            // 2. Multi-frame SeqCtr (resilient to retries/resets), ACK echoed $seq, or ACK/NACK flow byte.
             if fam_frames.len() >= 3 && bucket.key.dir == UsbDir::HostToDev {
-                if let Some((seq_col, modulo)) =
-                    detect_inc_seq_col(&fam_frames, body_start, data_end)
-                {
+                if let Some(seq_hit) = detect_inc_seq_col(&fam_frames, body_start, data_end) {
+                    let seq_col = seq_hit.col;
+                    let modulo = seq_hit.modulo;
                     let mut seq_ann =
                         FieldAnnotation::simple(seq_col, seq_col + 1, FieldRole::SeqCtr, "包序号");
                     seq_ann.codec = if modulo == 128 {
@@ -502,30 +537,35 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
                     };
                     seq_ann.constraint = FieldConstraint::Increment { stride: 1, modulo };
                     seq_ann.scope = scope.clone();
+                    let extra = format_seq_extra(&seq_hit);
                     suggestions.push(AnnotationSuggestionDto {
                         id: format!("{}-seq", bucket.id),
                         layer: SuggestionLayer::Primary,
                         family_id: Some(bucket.id.clone()),
                         confidence: 0.95,
-                        reason: format!("跨 {} 帧严格 +1 递增 (mod {modulo})", fam_frames.len()),
+                        reason: format!(
+                            "跨 {} 帧递增 (mod {modulo}){extra}{scope_note}",
+                            fam_frames.len()
+                        ),
                         annotation: seq_ann,
                     });
                     covered[seq_col] = true;
                     col_behaviors[seq_col].kind = ColBehaviorKind::SeqInc;
-                    col_behaviors[seq_col].hint = format!("+1 递增 (mod {modulo})");
+                    col_behaviors[seq_col].hint = format!("+1 递增 (mod {modulo}){extra}");
                 }
             } else if fam_frames.len() >= 2
                 && bucket.key.dir == UsbDir::DevToHost
                 && let Some(pi) = paired_idx
-                && let Some(req_seq_col) = seq_cols_by_bucket[pi]
+                && let Some(req_seq_hit) = seq_cols_by_bucket[pi]
             {
                 let req_bucket = &buckets[pi];
+                let req_seq_col = req_seq_hit.col;
                 let pairs: Vec<(&[u8], u8)> = req_bucket
                     .indices
                     .iter()
                     .filter_map(|&ri| {
                         let next = frames.get(ri + 1)?;
-                        if next.dir == UsbDir::DevToHost && bucket.indices.contains(&(ri + 1)) {
+                        if next.dir == UsbDir::DevToHost && frame_to_bucket[ri + 1] == bi {
                             let sv = *frames[ri].bytes.get(req_seq_col)?;
                             Some((next.bytes.as_slice(), sv))
                         } else {
@@ -555,7 +595,7 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
                                 family_id: Some(bucket.id.clone()),
                                 confidence: 0.96,
                                 reason: format!(
-                                    "与配对请求帧列 {req_seq_col} 逐帧完全一致 (可作 $seq 校验)"
+                                    "与配对请求帧列 {req_seq_col} 逐帧完全一致 (可作 $seq 校验){scope_note}"
                                 ),
                                 annotation: ack_seq,
                             });
@@ -564,6 +604,41 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
                             col_behaviors[col].hint = StrBuf::from("回显请求包序号 ($seq)");
                         }
                     }
+                }
+                // Detect ACK/NACK flow-control byte by correlating reply value with next H2D seq advance vs retry.
+                if bucket.key.frame_len <= 10
+                    && let Some(ack_hit) = detect_ack_nack_col(&AckNackCtx {
+                        frames,
+                        frame_to_bucket: &frame_to_bucket,
+                        req_indices: &req_bucket.indices,
+                        ack_bucket_idx: bi,
+                        start: body_start,
+                        end: data_end,
+                        covered: &covered,
+                        req_seq: req_seq_hit,
+                    })
+                {
+                    let col = ack_hit.col;
+                    let mut st_ann = FieldAnnotation::simple(
+                        col,
+                        col + 1,
+                        FieldRole::StatusAck,
+                        "ACK/NACK 状态",
+                    );
+                    st_ann.codec = FieldCodec::U8;
+                    st_ann.constraint = FieldConstraint::WildcardAny;
+                    st_ann.scope = scope.clone();
+                    suggestions.push(AnnotationSuggestionDto {
+                        id: format!("{}-ack-nack-{col}", bucket.id),
+                        layer: SuggestionLayer::Primary,
+                        family_id: Some(bucket.id.clone()),
+                        confidence: 0.95,
+                        reason: format!("流控关联识别: {}{scope_note}", ack_hit.summary),
+                        annotation: st_ann,
+                    });
+                    covered[col] = true;
+                    col_behaviors[col].kind = ColBehaviorKind::Varying;
+                    col_behaviors[col].hint = ack_hit.summary;
                 }
             }
 
@@ -724,10 +799,17 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
                     col += 1;
                 }
                 let rem_len = col - start;
-                let all_nibble = fam_frames
-                    .iter()
-                    .all(|f| f[start..col].iter().all(|&b| b < 0x10));
+                let all_nibble = rem_len >= 2
+                    && rem_len.is_multiple_of(2)
+                    && fam_frames
+                        .iter()
+                        .all(|f| f[start..col].iter().all(|&b| b < 0x10));
                 let all_const = (start..col).all(|c| col_behaviors[c].distinct_cnt == 1);
+                let nibble_codec = if all_nibble {
+                    Some(infer_nibble_endian_many(&fam_frames, start, col))
+                } else {
+                    None
+                };
                 let (role, label, constraint, reason) = if bucket.key.dir == UsbDir::DevToHost {
                     if rem_len == 1 && all_const && fam_frames.len() >= 2 {
                         (
@@ -735,9 +817,20 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
                             "ACK 状态",
                             FieldConstraint::FixedConst,
                             format!(
-                                "响应帧列 [{start}..{col}) 在 {} 帧中保持恒定 (0x{:02X})",
+                                "响应帧列 [{start}..{col}) 在 {} 帧中保持恒定 (0x{:02X}){scope_note}",
                                 fam_frames.len(),
                                 fam_frames[0][start]
+                            ),
+                        )
+                    } else if let Some(nc) = nibble_codec {
+                        let preview = preview_nibble_ascii(&fam_frames[0][start..col], nc);
+                        (
+                            FieldRole::Payload,
+                            "Nibble 响应数据",
+                            FieldConstraint::WildcardAny,
+                            format!(
+                                "响应帧区间 [{start}..{col}) ({rem_len}B -> {}B) 所有字节 < 0x10, 推断为 {nc:?}{preview}{scope_note}",
+                                rem_len / 2
                             ),
                         )
                     } else {
@@ -746,37 +839,97 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
                             "响应数据/状态",
                             FieldConstraint::WildcardAny,
                             format!(
-                                "响应帧剩余区间 [{start}..{col}) ({rem_len}B), 默认作为可变数据通配 ??"
+                                "响应帧剩余区间 [{start}..{col}) ({rem_len}B), 默认作为可变数据通配 ??{scope_note}"
                             ),
                         )
                     }
+                } else if let Some(nc) = nibble_codec {
+                    let preview = preview_nibble_ascii(&fam_frames[0][start..col], nc);
+                    (
+                        FieldRole::Payload,
+                        "Nibble 数据载荷",
+                        FieldConstraint::Auto,
+                        format!(
+                            "请求帧区间 [{start}..{col}) ({rem_len}B -> {}B) 所有字节 < 0x10, 推断为 {nc:?}{preview}{scope_note}",
+                            rem_len / 2
+                        ),
+                    )
                 } else {
-                    let extra = if rem_len == 2 && all_nibble {
-                        ", 所有字节均 < 0x10, 疑似高低半字节 Nibble 编码"
-                    } else {
-                        ""
-                    };
                     (
                         FieldRole::Payload,
                         "数据载荷",
                         FieldConstraint::Auto,
-                        format!("请求帧剩余区间 [{start}..{col}) ({rem_len}B){extra}"),
+                        format!("请求帧剩余区间 [{start}..{col}) ({rem_len}B){scope_note}"),
                     )
                 };
                 let mut rem_ann = FieldAnnotation::simple(start, col, role, label);
                 rem_ann.constraint = constraint;
                 rem_ann.scope = scope.clone();
-                if bucket.key.dir == UsbDir::HostToDev && rem_len == 2 && all_nibble {
-                    rem_ann.codec = FieldCodec::NibbleBe;
+                if let Some(nc) = nibble_codec {
+                    rem_ann.codec = nc;
                 }
                 suggestions.push(AnnotationSuggestionDto {
                     id: format!("{}-rem-{start}-{col}", bucket.id),
                     layer: SuggestionLayer::Primary,
                     family_id: Some(bucket.id.clone()),
-                    confidence: if fam_frames.len() >= 3 { 0.84 } else { 0.68 },
+                    confidence: if all_nibble || fam_frames.len() >= 3 {
+                        0.86
+                    } else {
+                        0.68
+                    },
                     reason,
                     annotation: rem_ann,
                 });
+
+                // Nested detail hints inside non-nibble body spans (embedded ASCII tags & zero padding).
+                if !all_nibble && rem_len >= 4 {
+                    for (r_idx, (as_s, as_e, text)) in find_ascii_runs(&fam_frames[0], start, col)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if as_e - as_s >= 3
+                            && fam_frames
+                                .iter()
+                                .all(|f| f[as_s..as_e] == fam_frames[0][as_s..as_e])
+                        {
+                            let mut asc_ann = FieldAnnotation::simple(
+                                as_s,
+                                as_e,
+                                FieldRole::ModelId,
+                                &format!("ASCII {text}"),
+                            );
+                            asc_ann.codec = FieldCodec::Ascii;
+                            asc_ann.scope = scope.clone();
+                            suggestions.push(AnnotationSuggestionDto {
+                                id: format!("{}-body-ascii-{r_idx}", bucket.id),
+                                layer: SuggestionLayer::Detail,
+                                family_id: Some(bucket.id.clone()),
+                                confidence: 0.85,
+                                reason: format!(
+                                    "数据区列 [{as_s}..{as_e}) 为固定可打印 ASCII \"{text}\"{scope_note}"
+                                ),
+                                annotation: asc_ann,
+                            });
+                        }
+                    }
+                    for (p_idx, (ps, pe)) in find_zero_runs(&fam_frames, start, col)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let mut pad_ann =
+                            FieldAnnotation::simple(ps, pe, FieldRole::Padding, "0x00 填充");
+                        pad_ann.constraint = FieldConstraint::FixedConst;
+                        pad_ann.scope = scope.clone();
+                        suggestions.push(AnnotationSuggestionDto {
+                            id: format!("{}-pad-{p_idx}", bucket.id),
+                            layer: SuggestionLayer::Detail,
+                            family_id: Some(bucket.id.clone()),
+                            confidence: 0.8,
+                            reason: format!("列 [{ps}..{pe}) 在全部样本中恒为 0x00 填充"),
+                            annotation: pad_ann,
+                        });
+                    }
+                }
             }
         }
 
@@ -822,13 +975,285 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
         });
     }
 
+    // Cross-family metadata correlation: detect section total-size / chunk-count hints.
+    append_bulk_meta_suggestions(frames, &buckets, &hdr_groups, &families, &mut suggestions);
+
+    // Deduplicate identical Primary suggestions sharing the exact same minimal scope & byte span
+    // (e.g. echoed H->D/D->H opcodes like F0 7E 48 7F where a single dir-agnostic rule suffices).
+    let mut deduped: Vec<AnnotationSuggestionDto> = Vec::with_capacity(suggestions.len());
+    for item in suggestions {
+        let dup_pos = deduped.iter().position(|prev| {
+            prev.layer == item.layer
+                && prev.annotation.scope == item.annotation.scope
+                && prev.annotation.start_col == item.annotation.start_col
+                && prev.annotation.end_col == item.annotation.end_col
+                && prev.annotation.bit_slice == item.annotation.bit_slice
+        });
+        if let Some(pos) = dup_pos {
+            if item.confidence > deduped[pos].confidence {
+                deduped[pos] = item;
+            }
+        } else {
+            deduped.push(item);
+        }
+    }
+
+    let timeline = build_protocol_timeline(frames, &frame_to_bucket, &buckets, &hdr_groups);
+
     FrameAssistReport {
         shared_prefix_len,
         opcode_col: global_opcode_col,
         phases,
         families,
-        suggestions,
+        suggestions: deduped,
+        timeline,
     }
+}
+
+fn preview_short_hex(bytes: &[u8], max_bytes: usize) -> StrBuf {
+    if bytes.len() <= max_bytes {
+        format_hex(bytes)
+    } else {
+        let head = format_hex(&bytes[..max_bytes]);
+        format!("{head} ... ({}B)", bytes.len())
+    }
+}
+
+fn bucket_short_name(bucket: &FamilyBucket) -> StrBuf {
+    match bucket.key.op_byte {
+        Some(op) => format!("Op 0x{op:02X} ({}B)", bucket.key.frame_len),
+        None if bucket.key.is_sysex => format!("SysEx ({}B)", bucket.key.frame_len),
+        None => format!("非SysEx ({}B)", bucket.key.frame_len),
+    }
+}
+
+/// Builds a folded chronological protocol timeline capturing mode switches, handshakes,
+/// bulk streaming runs (with exact retry counts), unsolicited device frames, and stray glitches.
+fn build_protocol_timeline(
+    frames: &[DirectedFrame],
+    frame_to_bucket: &[usize],
+    buckets: &[FamilyBucket],
+    _hdr_groups: &[HeaderGroup],
+) -> Vec<TimelineEntryDto> {
+    let mut out: Vec<TimelineEntryDto> = Vec::new();
+    let mut last_ep: Option<(u16, u16)> = None;
+    let mut last_ts_ms: Option<u64> = None;
+    let mut last_fold_key: Option<(usize, Option<usize>, u16, u16)> = None;
+    let mut last_req_idx: Option<usize> = None;
+
+    let mut idx = 0usize;
+    while idx < frames.len() {
+        let frame = &frames[idx];
+        let ep = (frame.bus, frame.dev_addr);
+        if ep != (0, 0)
+            && let Some(prev_ep) = last_ep
+            && prev_ep != ep
+        {
+            let dt = last_ts_ms.map_or(0, |t| frame.ts_ms.saturating_sub(t));
+            let entry_idx = out.len();
+            out.push(TimelineEntryDto {
+                idx: entry_idx,
+                kind: StrBuf::from("usb_reconnect"),
+                bus: ep.0,
+                dev_addr: ep.1,
+                label: format!(
+                    "USB 重枚举 ({}:{} -> {}:{})",
+                    prev_ep.0, prev_ep.1, ep.0, ep.1
+                ),
+                start_seq: frame.seq,
+                end_seq: frame.seq,
+                start_ts_ms: frame.ts_ms,
+                end_ts_ms: frame.ts_ms,
+                dt_from_prev_ms: dt,
+                repeat_cnt: 1,
+                retry_cnt: 0,
+                sample_req_hex: StrBuf::new(),
+                sample_rep_hex: StrBuf::new(),
+                note: format!("模式切换间隔 {dt}ms"),
+            });
+            last_fold_key = None;
+            last_req_idx = None;
+        }
+        if ep != (0, 0) {
+            last_ep = Some(ep);
+        }
+
+        // Skip 1-byte realtime heartbeat noise in timeline summaries.
+        if frame.bytes.len() == 1 && frame.bytes[0] >= 0xF8 {
+            idx += 1;
+            continue;
+        }
+
+        let dt = last_ts_ms.map_or(0, |t| frame.ts_ms.saturating_sub(t));
+
+        // Stray non-SysEx frames (e.g. capture glitches).
+        if !is_sysex(&frame.bytes) {
+            let entry_idx = out.len();
+            out.push(TimelineEntryDto {
+                idx: entry_idx,
+                kind: StrBuf::from("glitch"),
+                bus: ep.0,
+                dev_addr: ep.1,
+                label: format!("异常/非 SysEx ({}B)", frame.bytes.len()),
+                start_seq: frame.seq,
+                end_seq: frame.seq,
+                start_ts_ms: frame.ts_ms,
+                end_ts_ms: frame.ts_ms,
+                dt_from_prev_ms: dt,
+                repeat_cnt: 1,
+                retry_cnt: 0,
+                sample_req_hex: preview_short_hex(&frame.bytes, 12),
+                sample_rep_hex: StrBuf::new(),
+                note: StrBuf::from("疑似抓包毛刺或非标准帧"),
+            });
+            last_ts_ms = Some(frame.ts_ms);
+            last_fold_key = None;
+            last_req_idx = None;
+            idx += 1;
+            continue;
+        }
+
+        // Unsolicited Dev->Host SysEx frames (no immediate preceding Host->Dev request).
+        if frame.dir == UsbDir::DevToHost {
+            let bi = frame_to_bucket[idx];
+            let b_name = bucket_short_name(&buckets[bi]);
+            let ascii_hint = find_ascii_runs(&frame.bytes, 1, frame.bytes.len().saturating_sub(1))
+                .into_iter()
+                .find(|(s, e, _)| e - s >= 3)
+                .map(|(_, _, text)| format!("含 ASCII \"{text}\""))
+                .unwrap_or_else(|| StrBuf::from("设备主动上报"));
+            let entry_idx = out.len();
+            out.push(TimelineEntryDto {
+                idx: entry_idx,
+                kind: StrBuf::from("unsolicited"),
+                bus: ep.0,
+                dev_addr: ep.1,
+                label: format!("D->H 主动上报 {b_name}"),
+                start_seq: frame.seq,
+                end_seq: frame.seq,
+                start_ts_ms: frame.ts_ms,
+                end_ts_ms: frame.ts_ms,
+                dt_from_prev_ms: dt,
+                repeat_cnt: 1,
+                retry_cnt: 0,
+                sample_req_hex: StrBuf::new(),
+                sample_rep_hex: preview_short_hex(&frame.bytes, 14),
+                note: ascii_hint,
+            });
+            last_ts_ms = Some(frame.ts_ms);
+            last_fold_key = None;
+            last_req_idx = None;
+            idx += 1;
+            continue;
+        }
+
+        // Host->Dev SysEx: peek immediately following Dev->Host SysEx reply(ies) within 500ms.
+        let req_bi = frame_to_bucket[idx];
+        let mut rep_bi: Option<usize> = None;
+        let mut rep_idx: Option<usize> = None;
+        let mut end_seq = frame.seq;
+        let mut end_ts_ms = frame.ts_ms;
+        let mut scan = idx + 1;
+        while scan < frames.len() {
+            let next = &frames[scan];
+            if !frame.same_usb_ep(next) {
+                break;
+            }
+            if next.bytes.len() == 1 && next.bytes[0] >= 0xF8 {
+                scan += 1;
+                continue;
+            }
+            if next.dir == UsbDir::DevToHost
+                && is_sysex(&next.bytes)
+                && next.ts_ms.saturating_sub(frame.ts_ms) <= 500
+            {
+                if rep_bi.is_none() {
+                    rep_bi = Some(frame_to_bucket[scan]);
+                    rep_idx = Some(scan);
+                }
+                end_seq = next.seq;
+                end_ts_ms = next.ts_ms;
+                scan += 1;
+                continue;
+            }
+            break;
+        }
+
+        let fold_key = (req_bi, rep_bi, ep.0, ep.1);
+        if last_fold_key == Some(fold_key)
+            && let Some(prev_entry) = out.last_mut()
+        {
+            let is_retry = last_req_idx.is_some_and(|pi| frames[pi].bytes == frame.bytes);
+            if is_retry {
+                prev_entry.retry_cnt += 1;
+            } else {
+                prev_entry.repeat_cnt += 1;
+            }
+            prev_entry.end_seq = end_seq;
+            prev_entry.end_ts_ms = end_ts_ms;
+            if prev_entry.repeat_cnt >= 3 {
+                prev_entry.kind = StrBuf::from("chunk_run");
+            }
+            let r_note = if prev_entry.retry_cnt > 0 {
+                format!(", 含 {} 次重传", prev_entry.retry_cnt)
+            } else {
+                StrBuf::new()
+            };
+            prev_entry.note = format!(
+                "连续 {} 帧{} (耗时 {}ms)",
+                prev_entry.repeat_cnt,
+                r_note,
+                prev_entry.end_ts_ms.saturating_sub(prev_entry.start_ts_ms)
+            );
+            last_req_idx = Some(idx);
+            last_ts_ms = Some(end_ts_ms);
+            idx = scan;
+            continue;
+        }
+
+        let req_name = bucket_short_name(&buckets[req_bi]);
+        let (kind, label, sample_rep_hex, note) = if let (Some(rbi), Some(ri)) = (rep_bi, rep_idx) {
+            let rep_name = bucket_short_name(&buckets[rbi]);
+            let reply_dt = frames[ri].ts_ms.saturating_sub(frame.ts_ms);
+            (
+                StrBuf::from("req_rep"),
+                format!("H->D {req_name} <-> D->H {rep_name}"),
+                preview_short_hex(&frames[ri].bytes, 12),
+                format!("响应延迟 {reply_dt}ms"),
+            )
+        } else {
+            (
+                StrBuf::from("one_way"),
+                format!("H->D {req_name} (单向)"),
+                StrBuf::new(),
+                StrBuf::from("无立即响应"),
+            )
+        };
+        let entry_idx = out.len();
+        out.push(TimelineEntryDto {
+            idx: entry_idx,
+            kind,
+            bus: ep.0,
+            dev_addr: ep.1,
+            label,
+            start_seq: frame.seq,
+            end_seq,
+            start_ts_ms: frame.ts_ms,
+            end_ts_ms,
+            dt_from_prev_ms: dt,
+            repeat_cnt: 1,
+            retry_cnt: 0,
+            sample_req_hex: preview_short_hex(&frame.bytes, 14),
+            sample_rep_hex,
+            note,
+        });
+        last_fold_key = Some(fold_key);
+        last_req_idx = Some(idx);
+        last_ts_ms = Some(end_ts_ms);
+        idx = scan;
+    }
+
+    out
 }
 
 fn build_non_sysex_families(frames: &[DirectedFrame]) -> Vec<FrameFamilyDto> {
@@ -916,24 +1341,38 @@ fn split_header_groups(
                 branches.push((byte, vec![idx]));
             }
         }
-        // Split as distinct protocol headers when every branch has >= 2 frames and at least
-        // one branch carries a longer static sub-prefix (e.g. normal mode vs DFU mode).
-        let all_multi = branches.iter().all(|(_, list)| list.len() >= 2);
-        let has_deep_branch = branches.iter().any(|(_, list)| {
-            if list.len() < 2 {
-                return false;
+        // Split as distinct protocol headers only when fanout is bounded and branches carry
+        // genuinely distinct deeper static sub-prefixes (never splitting on opcodes, 128-way
+        // sequence counters, or identical constant commands).
+        if branches.len() >= 2 && branches.len() <= 8 {
+            let mut deep_cnt = 0usize;
+            let mut has_very_deep = false;
+            for (_, list) in &branches {
+                if list.len() < 2 {
+                    continue;
+                }
+                let sub_bytes: Vec<Vec<u8>> =
+                    list.iter().map(|&i| frames[i].bytes.clone()).collect();
+                let sub_min = sub_bytes.iter().map(Vec::len).min().unwrap_or(0);
+                let sub_max = sub_bytes.iter().map(Vec::len).max().unwrap_or(0);
+                let sub_p = common_prefix_len(&sub_bytes).min(sub_min.saturating_sub(1));
+                let has_variance = sub_min != sub_max
+                    || sub_bytes
+                        .iter()
+                        .any(|b| b.get(sub_p) != sub_bytes[0].get(sub_p));
+                if has_variance && sub_p > p_len + 1 {
+                    deep_cnt += 1;
+                    if sub_p >= p_len + 3 {
+                        has_very_deep = true;
+                    }
+                }
             }
-            let sub_bytes: Vec<Vec<u8>> = list.iter().map(|&i| frames[i].bytes.clone()).collect();
-            let sub_min = sub_bytes.iter().map(Vec::len).min().unwrap_or(0);
-            let sub_p = common_prefix_len(&sub_bytes).min(sub_min.saturating_sub(1));
-            sub_p > p_len + 1
-        });
-
-        if branches.len() >= 2 && all_multi && has_deep_branch {
-            for (_, list) in branches {
-                split_header_groups(frames, &list, depth + 1, out);
+            if deep_cnt >= 2 || (p_len <= 4 && branches.len() <= 4 && has_very_deep) {
+                for (_, list) in branches {
+                    split_header_groups(frames, &list, depth + 1, out);
+                }
+                return;
             }
-            return;
         }
     }
 
@@ -1086,20 +1525,536 @@ fn init_col_behaviors(
     out
 }
 
-fn detect_inc_seq_col(frames: &[Vec<u8>], start: usize, end: usize) -> Option<(usize, u32)> {
+#[derive(Debug, Clone, Copy)]
+struct SeqColHit {
+    col: usize,
+    modulo: u32,
+    retry_cnt: usize,
+    reset_cnt: usize,
+}
+
+fn format_seq_extra(hit: &SeqColHit) -> StrBuf {
+    if hit.retry_cnt == 0 && hit.reset_cnt == 0 {
+        return StrBuf::from(", 严格连续");
+    }
+    format!(
+        ", 含 {} 次重传 / {} 次归零重置",
+        hit.retry_cnt, hit.reset_cnt
+    )
+}
+
+fn detect_inc_seq_col(frames: &[Vec<u8>], start: usize, end: usize) -> Option<SeqColHit> {
+    if frames.len() < 3 {
+        return None;
+    }
+    let total = frames.len().saturating_sub(1);
+    let mut best: Option<(usize, SeqColHit)> = None;
+
     for col in start..end {
         let all_u7 = frames.iter().all(|f| f[col] < 0x80);
         let modulo: u32 = if all_u7 { 128 } else { 256 };
-        let ok = frames.windows(2).all(|w| {
+        let mut distinct: Vec<u8> = Vec::new();
+        let mut inc_ok = 0usize;
+        let mut retry_cnt = 0usize;
+        let mut reset_cnt = 0usize;
+        let mut bad = 0usize;
+
+        for f in frames {
+            let b = f[col];
+            if !distinct.contains(&b) {
+                distinct.push(b);
+            }
+        }
+        if distinct.len() < 3 {
+            continue;
+        }
+        for w in frames.windows(2) {
             let prev = u32::from(w[0][col]);
             let curr = u32::from(w[1][col]);
-            (prev + 1) % modulo == curr
-        });
-        if ok {
-            return Some((col, modulo));
+            if (prev + 1) % modulo == curr {
+                inc_ok += 1;
+            } else if curr == prev {
+                retry_cnt += 1;
+            } else if curr == 0 && prev != 0 {
+                reset_cnt += 1;
+            } else {
+                bad += 1;
+            }
+        }
+        let valid = inc_ok + retry_cnt + reset_cnt;
+        if inc_ok >= 2 && valid * 10 >= total * 9 && inc_ok >= bad * 2 {
+            let cand = SeqColHit {
+                col,
+                modulo,
+                retry_cnt,
+                reset_cnt,
+            };
+            let replace = match best {
+                None => true,
+                Some((best_inc, _)) => inc_ok > best_inc,
+            };
+            if replace {
+                best = Some((inc_ok, cand));
+            }
+        }
+    }
+    best.map(|(_, hit)| hit)
+}
+
+struct AckNackHit {
+    col: usize,
+    summary: StrBuf,
+}
+
+struct AckNackCtx<'a> {
+    frames: &'a [DirectedFrame],
+    frame_to_bucket: &'a [usize],
+    req_indices: &'a [usize],
+    ack_bucket_idx: usize,
+    start: usize,
+    end: usize,
+    covered: &'a [bool],
+    req_seq: SeqColHit,
+}
+
+fn detect_ack_nack_col(ctx: &AckNackCtx<'_>) -> Option<AckNackHit> {
+    for col in ctx.start..ctx.end {
+        if ctx.covered[col] {
+            continue;
+        }
+        // Track (value, advance_cnt, repeat_cnt) tuples without requiring std HashMap (no_std).
+        let mut stats: Vec<(u8, usize, usize)> = Vec::new();
+        for &ri in ctx.req_indices {
+            let Some(ack_f) = ctx.frames.get(ri + 1) else {
+                continue;
+            };
+            let Some(next_req) = ctx.frames.get(ri + 2) else {
+                continue;
+            };
+            if ack_f.dir != UsbDir::DevToHost
+                || next_req.dir != UsbDir::HostToDev
+                || ctx.frame_to_bucket[ri + 1] != ctx.ack_bucket_idx
+                || ctx.frame_to_bucket[ri + 2] != ctx.frame_to_bucket[ri]
+                || !ctx.frames[ri].same_usb_ep(ack_f)
+                || !ack_f.same_usb_ep(next_req)
+            {
+                continue;
+            }
+            let Some(&sv_prev) = ctx.frames[ri].bytes.get(ctx.req_seq.col) else {
+                continue;
+            };
+            let Some(&sv_next) = next_req.bytes.get(ctx.req_seq.col) else {
+                continue;
+            };
+            let Some(&val) = ack_f.bytes.get(col) else {
+                continue;
+            };
+            let adv = u32::from(sv_next) == (u32::from(sv_prev) + 1) % ctx.req_seq.modulo;
+            let rep = sv_next == sv_prev;
+            if !adv && !rep {
+                continue;
+            }
+            if let Some(entry) = stats.iter_mut().find(|e| e.0 == val) {
+                if adv {
+                    entry.1 += 1;
+                } else {
+                    entry.2 += 1;
+                }
+            } else {
+                stats.push((val, usize::from(adv), usize::from(rep)));
+            }
+        }
+        if !(2..=4).contains(&stats.len()) {
+            continue;
+        }
+        let mut ack_vals: Vec<u8> = Vec::new();
+        let mut nack_vals: Vec<u8> = Vec::new();
+        for (val, adv_cnt, rep_cnt) in stats {
+            if adv_cnt >= 2 && adv_cnt > rep_cnt * 2 {
+                ack_vals.push(val);
+            } else if rep_cnt >= 1 && rep_cnt >= adv_cnt {
+                nack_vals.push(val);
+            }
+        }
+        if !ack_vals.is_empty() && !nack_vals.is_empty() {
+            let ack_s = ack_vals
+                .iter()
+                .map(|v| format!("0x{v:02X}"))
+                .collect::<Vec<StrBuf>>()
+                .join("/");
+            let nack_s = nack_vals
+                .iter()
+                .map(|v| format!("0x{v:02X}"))
+                .collect::<Vec<StrBuf>>()
+                .join("/");
+            return Some(AckNackHit {
+                col,
+                summary: format!("ACK={ack_s}(推进序号) / NACK={nack_s}(触发重传)"),
+            });
         }
     }
     None
+}
+
+fn map_integrity_codec(codec: IntegrityCodec) -> FieldCodec {
+    match codec {
+        IntegrityCodec::U7Be => FieldCodec::MidiU7Be,
+        IntegrityCodec::U7Le => FieldCodec::MidiU7Le,
+        IntegrityCodec::NibbleBe => FieldCodec::NibbleBe,
+        IntegrityCodec::NibbleLe => FieldCodec::NibbleLe,
+    }
+}
+
+fn infer_minimal_scope(
+    bucket: &FamilyBucket,
+    grp: &HeaderGroup,
+    is_multi_hdr: bool,
+    sample: &[u8],
+    all_buckets: &[FamilyBucket],
+) -> AnnotationScope {
+    if !bucket.key.is_sysex {
+        let same_dir_other_len = all_buckets.iter().any(|b| {
+            !b.key.is_sysex
+                && b.key.dir == bucket.key.dir
+                && b.key.frame_len != bucket.key.frame_len
+        });
+        return AnnotationScope {
+            dir: Some(bucket.key.dir),
+            exact_len: same_dir_other_len.then_some(bucket.key.frame_len),
+            match_col: None,
+            match_bytes: Vec::new(),
+        };
+    }
+
+    let match_end = grp
+        .opcode_col
+        .map_or(grp.prefix_len, |c| c + 1)
+        .min(sample.len());
+    let (match_col, match_bytes) = if is_multi_hdr {
+        (Some(0), sample[..match_end].to_vec())
+    } else if let Some(op) = bucket.key.op_byte {
+        (grp.opcode_col, vec![op])
+    } else {
+        (None, Vec::new())
+    };
+
+    // Only include `dir` if another bucket shares `(hdr_grp, op_byte)` in the opposite direction
+    // with a different frame length.
+    let opp_conflicts = all_buckets.iter().any(|b| {
+        b.key.is_sysex
+            && b.key.hdr_grp == bucket.key.hdr_grp
+            && b.key.op_byte == bucket.key.op_byte
+            && b.key.dir != bucket.key.dir
+            && b.key.frame_len != bucket.key.frame_len
+    });
+    // Only include `exact_len` if another bucket shares `(hdr_grp, op_byte, dir)` with a different length.
+    let same_op_diff_len = all_buckets.iter().any(|b| {
+        b.key.is_sysex
+            && b.key.hdr_grp == bucket.key.hdr_grp
+            && b.key.op_byte == bucket.key.op_byte
+            && b.key.dir == bucket.key.dir
+            && b.key.frame_len != bucket.key.frame_len
+    });
+
+    AnnotationScope {
+        dir: opp_conflicts.then_some(bucket.key.dir),
+        exact_len: same_op_diff_len.then_some(bucket.key.frame_len),
+        match_col,
+        match_bytes,
+    }
+}
+
+fn format_scope_note(scope: &AnnotationScope) -> StrBuf {
+    let mut parts: Vec<StrBuf> = Vec::new();
+    match scope.dir {
+        Some(UsbDir::HostToDev) => parts.push(StrBuf::from("H->D")),
+        Some(UsbDir::DevToHost) => parts.push(StrBuf::from("D->H")),
+        None => {}
+    }
+    if let Some(col) = scope.match_col
+        && !scope.match_bytes.is_empty()
+    {
+        let hx: StrBuf = scope
+            .match_bytes
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        parts.push(format!("@{col}=0x{hx}"));
+    }
+    if let Some(len) = scope.exact_len {
+        parts.push(format!("{len}B"));
+    }
+    if parts.is_empty() {
+        StrBuf::from(" · 自动作用域: 全局")
+    } else {
+        format!(" · 自动作用域: {}", parts.join(" "))
+    }
+}
+
+fn decode_nibbles(slice: &[u8], codec: FieldCodec) -> Vec<u8> {
+    let mut out = Vec::with_capacity(slice.len() / 2);
+    let big = matches!(codec, FieldCodec::NibbleBe);
+    let mut idx = 0usize;
+    while idx + 1 < slice.len() {
+        let b = if big {
+            (slice[idx] << 4) | slice[idx + 1]
+        } else {
+            (slice[idx + 1] << 4) | slice[idx]
+        };
+        out.push(b);
+        idx += 2;
+    }
+    out
+}
+
+fn score_decoded_bytes(bytes: &[u8]) -> i64 {
+    let mut score = 0i64;
+    let mut run = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_alphanumeric() {
+            run += 1;
+        } else {
+            if run >= 3 {
+                score += (run as i64) * 3;
+            }
+            run = 0;
+        }
+        if idx > 0 && b == bytes[idx - 1] {
+            score += 1;
+        }
+        if b == 0x00 || b == 0xFF {
+            score += 1;
+        }
+    }
+    if run >= 3 {
+        score += (run as i64) * 3;
+    }
+    score
+}
+
+fn infer_nibble_endian_many(frames: &[Vec<u8>], start: usize, end: usize) -> FieldCodec {
+    if end < start + 4 || frames.is_empty() {
+        return FieldCodec::NibbleBe;
+    }
+    let mut be_score = 0i64;
+    let mut le_score = 0i64;
+    for f in frames.iter().take(16) {
+        let be = decode_nibbles(&f[start..end], FieldCodec::NibbleBe);
+        let le = decode_nibbles(&f[start..end], FieldCodec::NibbleLe);
+        be_score += score_decoded_bytes(&be);
+        le_score += score_decoded_bytes(&le);
+    }
+    if le_score > be_score {
+        FieldCodec::NibbleLe
+    } else {
+        FieldCodec::NibbleBe
+    }
+}
+
+fn infer_nibble_endian(slice: &[u8]) -> FieldCodec {
+    if slice.len() < 4 {
+        return FieldCodec::NibbleBe;
+    }
+    let be = decode_nibbles(slice, FieldCodec::NibbleBe);
+    let le = decode_nibbles(slice, FieldCodec::NibbleLe);
+    if score_decoded_bytes(&le) > score_decoded_bytes(&be) {
+        FieldCodec::NibbleLe
+    } else {
+        FieldCodec::NibbleBe
+    }
+}
+
+fn preview_nibble_ascii(slice: &[u8], codec: FieldCodec) -> StrBuf {
+    let dec = decode_nibbles(slice, codec);
+    let runs = find_ascii_runs(&dec, 0, dec.len().min(32));
+    if let Some((_, _, text)) = runs.iter().find(|(s, e, _)| e - s >= 3) {
+        format!(", 解码含 ASCII \"{text}\"")
+    } else {
+        StrBuf::new()
+    }
+}
+
+fn find_zero_runs(frames: &[Vec<u8>], start: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut col = start;
+    while col < end {
+        if frames.iter().all(|f| f[col] == 0x00) {
+            let s = col;
+            while col < end && frames.iter().all(|f| f[col] == 0x00) {
+                col += 1;
+            }
+            if col - s >= 3 {
+                out.push((s, col));
+            }
+        } else {
+            col += 1;
+        }
+    }
+    out
+}
+
+fn append_bulk_meta_suggestions(
+    frames: &[DirectedFrame],
+    buckets: &[FamilyBucket],
+    hdr_groups: &[HeaderGroup],
+    families: &[FrameFamilyDto],
+    suggestions: &mut Vec<AnnotationSuggestionDto>,
+) {
+    // Identify H->D bulk nibble families with >= 16 decoded bytes and >= 4 frames.
+    for (bulk_bi, bulk) in buckets.iter().enumerate() {
+        if bulk.key.dir != UsbDir::HostToDev || !bulk.key.is_sysex || bulk.indices.len() < 4 {
+            continue;
+        }
+        let grp = &hdr_groups[bulk.key.hdr_grp];
+        let body_start = grp.opcode_col.map_or(grp.prefix_len, |c| c + 1);
+        if bulk.key.frame_len < body_start + 36 {
+            continue;
+        }
+        // Check if payload region after optional 1B seq and before optional 2B checksum is nibble-encoded.
+        let end_cands = [
+            bulk.key.frame_len.saturating_sub(3),
+            bulk.key.frame_len.saturating_sub(1),
+        ];
+        let start_cands = [body_start + 1, body_start];
+        let mut dec_chunk_len: Option<usize> = None;
+        for &ps in &start_cands {
+            for &pe in &end_cands {
+                if pe <= ps + 32 || !(pe - ps).is_multiple_of(2) {
+                    continue;
+                }
+                let ok = bulk
+                    .indices
+                    .iter()
+                    .take(8)
+                    .all(|&fi| frames[fi].bytes[ps..pe].iter().all(|&b| b < 0x10));
+                if ok {
+                    dec_chunk_len = Some((pe - ps) / 2);
+                    break;
+                }
+            }
+            if dec_chunk_len.is_some() {
+                break;
+            }
+        }
+        let Some(chunk_bytes) = dec_chunk_len else {
+            continue;
+        };
+
+        // Measure contiguous bulk-frame run lengths (sections) immediately following each control frame.
+        for (ctrl_bi, ctrl) in buckets.iter().enumerate() {
+            if ctrl_bi == bulk_bi
+                || ctrl.key.dir != UsbDir::HostToDev
+                || !ctrl.key.is_sysex
+                || ctrl.key.frame_len > 32
+            {
+                continue;
+            }
+            let cgrp = &hdr_groups[ctrl.key.hdr_grp];
+            let cs = cgrp.opcode_col.map_or(cgrp.prefix_len, |c| c + 1);
+            let ce = ctrl.key.frame_len.saturating_sub(1);
+            if ce < cs + 8 || !(ce - cs).is_multiple_of(2) {
+                continue;
+            }
+            let all_nib = ctrl
+                .indices
+                .iter()
+                .all(|&fi| frames[fi].bytes[cs..ce].iter().all(|&b| b < 0x10));
+            if !all_nib {
+                continue;
+            }
+            // Collect (ctrl_frame_idx, following_bulk_count) pairs for sections >= 4 packets.
+            let mut pairs: Vec<(usize, usize)> = Vec::new();
+            for &ci in &ctrl.indices {
+                let mut bulk_cnt = 0usize;
+                let mut prev_bulk_idx: Option<usize> = None;
+                let mut scan = ci + 1;
+                while scan < frames.len() {
+                    let f = &frames[scan];
+                    if f.dir == UsbDir::HostToDev {
+                        if bulk.indices.binary_search(&scan).is_ok() {
+                            // Deduplicate consecutive identical retransmissions so section counts stay accurate.
+                            let is_retry =
+                                prev_bulk_idx.is_some_and(|pi| frames[pi].bytes == f.bytes);
+                            if !is_retry {
+                                bulk_cnt += 1;
+                                prev_bulk_idx = Some(scan);
+                            }
+                        } else if bulk_cnt > 0 {
+                            break;
+                        }
+                    }
+                    scan += 1;
+                }
+                if bulk_cnt >= 4 {
+                    pairs.push((ci, bulk_cnt));
+                }
+            }
+            if pairs.is_empty() {
+                continue;
+            }
+            let dec_len = (ce - cs) / 2;
+            let codec = infer_nibble_endian(&frames[pairs[0].0].bytes[cs..ce]);
+            let scope = families[ctrl_bi].scope.clone();
+            let mut byte_off = 0usize;
+            while byte_off + 4 <= dec_len {
+                let mut match_cnt = 0usize;
+                let mut match_bytes_mode = 0usize;
+                for &(ci, b_cnt) in &pairs {
+                    let dec = decode_nibbles(&frames[ci].bytes[cs..ce], codec);
+                    let v_be = u32::from_be_bytes([
+                        dec[byte_off],
+                        dec[byte_off + 1],
+                        dec[byte_off + 2],
+                        dec[byte_off + 3],
+                    ]) as usize;
+                    if v_be == b_cnt {
+                        match_cnt += 1;
+                    } else if v_be > 0 {
+                        let ceil_chunks = v_be.div_ceil(chunk_bytes);
+                        if ceil_chunks == b_cnt {
+                            match_bytes_mode += 1;
+                        }
+                    }
+                }
+                let raw_s = cs + byte_off * 2;
+                let raw_e = raw_s + 8;
+                if match_cnt == pairs.len() {
+                    let mut meta_ann =
+                        FieldAnnotation::simple(raw_s, raw_e, FieldRole::Len, "分块数量");
+                    meta_ann.codec = codec;
+                    meta_ann.scope = scope.clone();
+                    suggestions.push(AnnotationSuggestionDto {
+                        id: format!("{}-meta-cnt-{byte_off}", ctrl.id),
+                        layer: SuggestionLayer::Detail,
+                        family_id: Some(ctrl.id.clone()),
+                        confidence: 0.94,
+                        reason: format!(
+                            "解码 u32_be 与后续 {} 段分块帧数完全吻合 ({chunk_bytes}B/块)",
+                            pairs.len()
+                        ),
+                        annotation: meta_ann,
+                    });
+                } else if match_bytes_mode == pairs.len() {
+                    let mut meta_ann =
+                        FieldAnnotation::simple(raw_s, raw_e, FieldRole::Len, "数据总字节数");
+                    meta_ann.codec = codec;
+                    meta_ann.scope = scope.clone();
+                    suggestions.push(AnnotationSuggestionDto {
+                        id: format!("{}-meta-size-{byte_off}", ctrl.id),
+                        layer: SuggestionLayer::Detail,
+                        family_id: Some(ctrl.id.clone()),
+                        confidence: 0.92,
+                        reason: format!(
+                            "解码 u32_be 按每块 {chunk_bytes}B 向上取整后与后续 {} 段分块数完全吻合",
+                            pairs.len()
+                        ),
+                        annotation: meta_ann,
+                    });
+                }
+                byte_off += 4;
+            }
+        }
+    }
 }
 
 struct StrideAddrHit {

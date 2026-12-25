@@ -6,6 +6,7 @@ import type {
   FieldConstraint,
   FieldRole,
   LearnerFindingDto,
+  TimelineEntryDto,
 } from "../types/protocol";
 import { arrLen, hexToBytes } from "../utils/platform";
 import { formatConstraintBadge, formatScopeBadge } from "../utils/spanInspector";
@@ -51,8 +52,9 @@ const CONSTRAINT_OPTS: readonly { val: ConstraintKind; label: string }[] = [
 ];
 
 export function StepAndFieldInspector(props: {
-  inspectorTab: "field" | "step";
-  onTabChange: (tab: "field" | "step") => void;
+  inspectorTab: "field" | "step" | "timeline";
+  onTabChange: (tab: "field" | "step" | "timeline") => void;
+  timeline: readonly TimelineEntryDto[];
   editingKey: string | null;
   annStartStr: string;
   annEndStr: string;
@@ -68,6 +70,8 @@ export function StepAndFieldInspector(props: {
   customLenStr: string;
   customMatchColStr: string;
   customMatchHex: string;
+  customMatchHexErr: string;
+  onAutoInferScope: () => void;
   useBitSlice: boolean;
   bitOffsetStr: string;
   bitWidthStr: string;
@@ -153,9 +157,70 @@ export function StepAndFieldInspector(props: {
           title="查看, 编辑并锁定学习出的步骤参数"
           onClick={(): void => props.onTabChange("step")}
         />
+        <ActionBtn
+          className={
+            props.inspectorTab === "timeline"
+              ? "btn btn-primary btn-xs"
+              : "btn btn-secondary btn-xs"
+          }
+          label={`通信时序 (${arrLen(props.timeline)})`}
+          title="按时间序折叠展示握手, 分块传输, 主动上报, 重枚举与异常毛刺"
+          onClick={(): void => props.onTabChange("timeline")}
+        />
       </div>
 
-      {props.inspectorTab === "field" ? (
+      {props.inspectorTab === "timeline" ? (
+        <div className="top-gap">
+          {arrLen(props.timeline) === 0 ? (
+            <div className="empty-box">暂无时序摘要, 请先加载或录制抓包数据.</div>
+          ) : (
+            <div className="chip-stack">
+              {props.timeline.map((item) => {
+                const badge =
+                  item.kind === "usb_reconnect"
+                    ? "重连"
+                    : item.kind === "chunk_run"
+                      ? "分块"
+                      : item.kind === "unsolicited"
+                        ? "上报"
+                        : item.kind === "glitch"
+                          ? "毛刺"
+                          : item.kind === "one_way"
+                            ? "单向"
+                            : "问答";
+                const epText =
+                  item.bus === 0 && item.dev_addr === 0 ? "" : `[${item.bus}:${item.dev_addr}] `;
+                const seqText =
+                  item.start_seq === item.end_seq
+                    ? `#${item.start_seq}`
+                    : `#${item.start_seq}..#${item.end_seq}`;
+                const dtText = item.dt_from_prev_ms > 0 ? ` +${item.dt_from_prev_ms}ms` : "";
+                return (
+                  <div key={`${item.idx}-${item.start_seq}`} className="inspector-box">
+                    <div className="card-head">
+                      <strong>
+                        {`${item.idx + 1}`.padStart(2, "0")}. [{badge}] {epText}
+                        {item.label}
+                      </strong>
+                      <span className="field-label muted">
+                        {seqText}
+                        {dtText}
+                      </span>
+                    </div>
+                    <div className="field-label">{item.note}</div>
+                    {item.sample_req_hex !== "" && (
+                      <div className="hex-mono field-label">H-&gt;D: {item.sample_req_hex}</div>
+                    )}
+                    {item.sample_rep_hex !== "" && (
+                      <div className="hex-mono field-label">D-&gt;H: {item.sample_rep_hex}</div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : props.inspectorTab === "field" ? (
         <div className="top-gap">
           <div className="form-grid-tight">
             <FieldBox label="起始列 (含)">
@@ -204,11 +269,19 @@ export function StepAndFieldInspector(props: {
               </FieldBox>
             )}
             <FieldBox label="作用范围">
-              <SelectInput
-                currVal={props.scopeMode}
-                opts={SCOPE_OPTS}
-                onValChange={(v): void => props.onScopeModeChange(v as ScopeMode)}
-              />
+              <div className="row-gap">
+                <SelectInput
+                  currVal={props.scopeMode}
+                  opts={SCOPE_OPTS}
+                  onValChange={(v): void => props.onScopeModeChange(v as ScopeMode)}
+                />
+                <ActionBtn
+                  className="btn btn-secondary btn-xs"
+                  label="自动推断"
+                  title="根据当前帧与同前缀帧族自动计算最小区分作用域"
+                  onClick={props.onAutoInferScope}
+                />
+              </div>
             </FieldBox>
             <FieldBox label="数据编码">
               <SelectInput
@@ -278,6 +351,11 @@ export function StepAndFieldInspector(props: {
                   placeholder="F0 21"
                   onValChange={props.onCustomMatchHexChange}
                 />
+                {props.customMatchHexErr !== "" && (
+                  <span className="field-label" style={{ color: "#f87171" }}>
+                    Hex 无效: {props.customMatchHexErr}
+                  </span>
+                )}
               </FieldBox>
             </div>
           )}
@@ -407,7 +485,9 @@ export function StepAndFieldInspector(props: {
                     ? "分块"
                     : finding.kind === "usb_reconnect"
                       ? "重连"
-                      : "问答";
+                      : finding.kind === "device_notify"
+                        ? "上报"
+                        : "问答";
                 const retryNote =
                   (finding.retry_cnt ?? 0) > 0 ? ` · 去重${finding.retry_cnt}次重试` : "";
                 return (

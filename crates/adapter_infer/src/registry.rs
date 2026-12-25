@@ -1,5 +1,5 @@
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String as StrBuf;
 use alloc::vec;
@@ -355,11 +355,12 @@ impl LearnerRegistry {
         }
     }
 
-    /// Creates a registry pre-populated with built-in transaction, chunk, and reconnect learners.
+    /// Creates a registry pre-populated with built-in transaction, chunk, notify, and reconnect learners.
     pub fn with_defaults() -> Self {
         let mut reg = Self::new();
         reg.register(Box::new(HandshakePairLearner));
         reg.register(Box::new(ChunkStreamLearner));
+        reg.register(Box::new(UnsolicitedNotifyLearner));
         reg.register(Box::new(UsbReconnectLearner));
         reg
     }
@@ -408,7 +409,11 @@ impl ProtocolLearner for HandshakePairLearner {
     }
 
     fn analyze(&self, ctx: &LearnerCtx<'_>) -> Vec<LearnerFinding> {
-        let chunk_keys = detect_chunk_run_keys(ctx.frames, ctx.annotations);
+        let owned_chunk_seqs: BTreeSet<u64> = ChunkStreamLearner
+            .analyze(ctx)
+            .into_iter()
+            .flat_map(|f| f.source_seqs)
+            .collect();
         let mut findings: Vec<LearnerFinding> = Vec::new();
         let mut prev_first_idx: Option<usize> = None;
         let mut idx = 0usize;
@@ -420,14 +425,7 @@ impl ProtocolLearner for HandshakePairLearner {
                 idx += 1;
                 continue;
             }
-            let key = frame_group_key(curr.dir, &curr.bytes, ctx.annotations);
-            let has_op_ann = has_opcode_ann(curr.dir, &curr.bytes, ctx.annotations);
-            let is_chunk_member = if has_op_ann {
-                chunk_keys.iter().any(|ck| ck.tag == key.tag)
-            } else {
-                chunk_keys.contains(&key)
-            };
-            if is_chunk_member {
+            if owned_chunk_seqs.contains(&curr.seq) {
                 idx += 1;
                 continue;
             }
@@ -534,6 +532,85 @@ impl ProtocolLearner for HandshakePairLearner {
             prev_first_idx = Some(idx);
             step_num += 1;
             idx += consumed.max(1);
+        }
+        findings
+    }
+}
+
+/// Built-in learner capturing unsolicited `Dev -> Host` SysEx announcements (e.g. boot info / final digest).
+pub struct UnsolicitedNotifyLearner;
+
+impl ProtocolLearner for UnsolicitedNotifyLearner {
+    fn id(&self) -> &str {
+        "device_notify"
+    }
+
+    fn desc(&self) -> &str {
+        "Detects unsolicited Dev->Host SysEx frames not immediately replying to a Host->Dev request"
+    }
+
+    fn analyze(&self, ctx: &LearnerCtx<'_>) -> Vec<LearnerFinding> {
+        let mut findings: Vec<LearnerFinding> = Vec::new();
+        let mut notify_num = 1usize;
+        for (idx, frame) in ctx.frames.iter().enumerate() {
+            if frame.dir != UsbDir::DevToHost || !is_sysex(&frame.bytes) {
+                continue;
+            }
+            // Walk back over consecutive Dev->Host replies (1-to-N) and 1-byte realtime frames.
+            let mut is_reply = false;
+            let mut back = idx;
+            while back > 0 {
+                back -= 1;
+                let prev = &ctx.frames[back];
+                if !frame.same_usb_ep(prev) {
+                    break;
+                }
+                if prev.bytes.len() == 1 && prev.bytes[0] >= 0xF8 {
+                    continue;
+                }
+                if prev.dir == UsbDir::HostToDev && is_sysex(&prev.bytes) {
+                    // Only treat as unsolicited when the prior Host frame is far away (> 500ms)
+                    // or when another Dev->Host frame already sat between them (unless close 1-to-N).
+                    let dt = frame.ts_ms.saturating_sub(prev.ts_ms);
+                    if dt <= 500 {
+                        is_reply = true;
+                    }
+                    break;
+                }
+                if prev.dir == UsbDir::DevToHost && is_sysex(&prev.bytes) {
+                    // If the preceding Dev->Host frame had a very tight timestamp gap (<= 50ms),
+                    // keep walking back to see if this is a multi-reply burst.
+                    if frame.ts_ms.saturating_sub(prev.ts_ms) <= 50 {
+                        continue;
+                    }
+                    break;
+                }
+                break;
+            }
+            if is_reply {
+                continue;
+            }
+            let mask = build_reply_mask(&[], &frame.bytes, ctx.annotations);
+            let label = format!("Device Notify #{notify_num} ({}B)", frame.bytes.len());
+            findings.push(LearnerFinding {
+                learner_id: StrBuf::from(self.id()),
+                kind: StrBuf::from("device_notify"),
+                title: label.clone(),
+                confidence: 0.85,
+                first_seq: frame.seq,
+                frame_cnt: 1,
+                source_seqs: vec![frame.seq],
+                retry_cnt: 0,
+                extra_reply_masks: Vec::new(),
+                steps: vec![TxStepSpec::ExpectOnly {
+                    label,
+                    expect_mask: mask,
+                    timeout_ms: 2000,
+                }],
+                envelopes: BTreeMap::new(),
+                summary: format!("Unsolicited Dev->Host {}B SysEx frame", frame.bytes.len()),
+            });
+            notify_num += 1;
         }
         findings
     }
@@ -694,6 +771,15 @@ impl ProtocolLearner for ChunkStreamLearner {
             let seq_info = detect_seq_field(&raw_frames, prefix_len, &profiles, ctx.annotations);
             let addr_info =
                 detect_addr_field(&raw_frames, prefix_len, frame_len - ck_end, ctx.annotations);
+            // Require genuine streaming evidence so small repeated control commands (e.g. 4x
+            // session select or metadata frames) stay as HandshakePair steps instead of chunks.
+            let is_true_chunk = seq_info.is_some()
+                || addr_info.is_some()
+                || solved_ck.is_some()
+                || (frame_len >= 32 && dedup_indices.len() >= 4);
+            if !is_true_chunk {
+                continue;
+            }
             let payload_start_abs = determine_data_start(
                 sample,
                 prefix_len,
@@ -903,24 +989,6 @@ fn frame_group_key(dir: UsbDir, bytes: &[u8], ann: &UserAnnotations) -> GroupKey
         len: bytes.len(),
         tag: bytes[..hdr_len].to_vec(),
     }
-}
-
-fn detect_chunk_run_keys(frames: &[DirectedFrame], ann: &UserAnnotations) -> Vec<GroupKey> {
-    let mut cnts: Vec<(GroupKey, usize)> = Vec::new();
-    for frame in frames {
-        if frame.dir != UsbDir::HostToDev || !is_sysex(&frame.bytes) {
-            continue;
-        }
-        let key = frame_group_key(frame.dir, &frame.bytes, ann);
-        if let Some((_, cnt)) = cnts.iter_mut().find(|(k, _)| *k == key) {
-            *cnt += 1;
-        } else {
-            cnts.push((key, 1));
-        }
-    }
-    cnts.into_iter()
-        .filter_map(|(key, cnt)| if cnt >= 3 { Some(key) } else { None })
-        .collect()
 }
 
 fn echo_field_matches(req: &[u8], rep: &[u8], ann: &UserAnnotations) -> bool {
