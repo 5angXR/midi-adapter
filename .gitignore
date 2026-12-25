@@ -14,6 +14,15 @@ web/public/*.wasm
 .coding-standard-repo/
 *.bak
 
+# Hardware captures, dumps, and firmware binaries (never commit to PUBLIC repo)
+*.jsonl
+*.pcap
+*.pcapng
+*.syx
+*.bin
+*.hex
+*.tgz
+
 # Editor & OS files
 .DS_Store
 .vscode/

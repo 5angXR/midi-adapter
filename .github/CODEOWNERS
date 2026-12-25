@@ -1,0 +1,9 @@
+# Guardrails, CI workflows, release automation, and protocol core require repo-owner review.
+/.github/                  @5angXR
+/.coding-standard.toml     @5angXR
+/*.base.json               @5angXR
+/rustfmt*.toml             @5angXR
+/sgconfig.yml              @5angXR
+/REVIEW.md                 @5angXR
+/Cargo.toml                @5angXR
+/crates/adapter_core/      @5angXR
