@@ -4,7 +4,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
-use adapter_core::{Endian, IntegrityAlgebra, IntegrityCodec, UsbDir, WireIntCodec, read_wire_int};
+use adapter_core::{
+    Endian, IntegrityAlgebra, IntegrityCodec, UsbDir, WireIntCodec, read_wire_int, resolve_span,
+};
 
 use crate::registry::{
     AnnotationScope, DirectedFrame, FieldAnnotation, FieldCodec, FieldConstraint, FieldRole,
@@ -483,12 +485,10 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
             // 1. Checksum detection on families with >= 4 frames.
             if fam_frames.len() >= 4
                 && let Ok(solved) = solve_integrity(&fam_frames)
+                && let Ok(ck_rng) = resolve_span(bucket.key.frame_len, solved.spec.target_span)
             {
-                let cs = solved.spec.target_span.start_from_head;
-                let ce = bucket
-                    .key
-                    .frame_len
-                    .saturating_sub(solved.spec.target_span.end_from_tail);
+                let cs = ck_rng.start;
+                let ce = ck_rng.end;
                 if cs >= body_start && ce <= body_end && cs < ce {
                     let alg_name = match solved.spec.alg {
                         IntegrityAlgebra::ModSum { .. } => "ModSum",
@@ -499,11 +499,8 @@ pub fn inspect_frames(frames: &[DirectedFrame], ann: &UserAnnotations) -> FrameA
                     let mut ck_ann = FieldAnnotation::simple(cs, ce, FieldRole::Checksum, "校验和");
                     ck_ann.codec = ck_codec;
                     ck_ann.scope = scope.clone();
-                    let in_s = solved.spec.input_span.start_from_head;
-                    let in_e = bucket
-                        .key
-                        .frame_len
-                        .saturating_sub(solved.spec.input_span.end_from_tail);
+                    let (in_s, in_e) = resolve_span(bucket.key.frame_len, solved.spec.input_span)
+                        .map_or((0, 0), |rng| (rng.start, rng.end));
                     suggestions.push(AnnotationSuggestionDto {
                         id: format!("{}-ck", bucket.id),
                         layer: SuggestionLayer::Primary,

@@ -1,9 +1,10 @@
 use std::string::String as StrBuf;
 
+use adapter_core::spec::{assemble_envelope, verify_and_unpack};
 use adapter_core::{
-    BitLens, BitOrder, Endian, FrameSpan, IntegrityAlgebra, IntegrityCodec, IntegrityDomain,
-    IntegritySpec, LogicalFrame, MidiSpec, NoopPluginHost, ParamBinding, ScaleSpec,
-    StreamTransform, UsbDir, encode_integrity_bytes, eval_integrity, pack_msb_block,
+    BitLens, BitOrder, Endian, EnvelopeSpec, FrameSpan, IntegrityAlgebra, IntegrityCodec,
+    IntegrityDomain, IntegritySpec, LogicalFrame, MidiSpec, NoopPluginHost, ParamBinding,
+    ScaleSpec, StreamTransform, UsbDir, encode_integrity_bytes, eval_integrity, pack_msb_block,
     plan_transaction, verify_dry_run, write_bits,
 };
 use adapter_infer::{
@@ -230,10 +231,7 @@ fn blind_reverse_benchmark_32_trials() {
                     }
 
                     // Stage 4 blind transform + cross-byte 11-bit lens recovery.
-                    let payload_span = FrameSpan {
-                        start_from_head: prefix.len(),
-                        end_from_tail: 1 + ck_len,
-                    };
+                    let payload_span = FrameSpan::new(prefix.len(), 1 + ck_len);
                     let payloads: Vec<Vec<u8>> = cluster
                         .frames
                         .iter()
@@ -385,14 +383,8 @@ fn modsum_bitxor_toggle_and_snapshot_diff() {
         IntegrityDomain::Wire,
         IntegritySpec {
             domain: IntegrityDomain::Wire,
-            input_span: FrameSpan {
-                start_from_head: 1,
-                end_from_tail: 2,
-            },
-            target_span: FrameSpan {
-                start_from_head: 6,
-                end_from_tail: 1,
-            },
+            input_span: FrameSpan::new(1, 2),
+            target_span: FrameSpan::new(6, 1),
             codec: IntegrityCodec::U7Be,
             alg: solved_mod.spec.alg,
         },
@@ -403,14 +395,8 @@ fn modsum_bitxor_toggle_and_snapshot_diff() {
 fn merge_learned_param_accumulates_multiple_params_and_snapshot() {
     let integrity = IntegritySpec {
         domain: IntegrityDomain::Wire,
-        input_span: FrameSpan {
-            start_from_head: 1,
-            end_from_tail: 2,
-        },
-        target_span: FrameSpan {
-            start_from_head: 10,
-            end_from_tail: 1,
-        },
+        input_span: FrameSpan::new(1, 2),
+        target_span: FrameSpan::new(10, 1),
         codec: IntegrityCodec::U7Be,
         alg: IntegrityAlgebra::ModSum {
             modulus: 128,
@@ -450,10 +436,7 @@ fn merge_learned_param_accumulates_multiple_params_and_snapshot() {
             dev_id: "my-amp",
             dev_name: "My Amp",
             sample_frame: &sample_write,
-            payload_span: FrameSpan {
-                start_from_head: 5,
-                end_from_tail: 2,
-            },
+            payload_span: FrameSpan::new(5, 2),
             integrity: Some(integrity),
             param_id: "amp.drive",
             param_label: "Drive",
@@ -489,10 +472,7 @@ fn merge_learned_param_accumulates_multiple_params_and_snapshot() {
             dev_id: "my-amp",
             dev_name: "My Amp",
             sample_frame: &sample_write,
-            payload_span: FrameSpan {
-                start_from_head: 5,
-                end_from_tail: 2,
-            },
+            payload_span: FrameSpan::new(5, 2),
             integrity: Some(integrity),
             param_id: "amp.bypass",
             param_label: "Bypass",
@@ -523,10 +503,7 @@ fn merge_learned_param_accumulates_multiple_params_and_snapshot() {
             dev_id: "my-amp",
             dev_name: "My Amp",
             sample_frame: &sample_dump,
-            payload_span: FrameSpan {
-                start_from_head: 5,
-                end_from_tail: 2,
-            },
+            payload_span: FrameSpan::new(5, 2),
             integrity: Some(integrity),
             param_id: "amp.drive",
             param_label: "Drive",
@@ -572,10 +549,7 @@ fn merge_learned_param_accumulates_multiple_params_and_snapshot() {
             dev_id: "simple-dev",
             dev_name: "Simple Dev",
             sample_frame: &no_ck_sample,
-            payload_span: FrameSpan {
-                start_from_head: 5,
-                end_from_tail: 1,
-            },
+            payload_span: FrameSpan::new(5, 1),
             integrity: None,
             param_id: "vol",
             param_label: "Volume",
@@ -1443,4 +1417,311 @@ fn assist_solves_nibble_bulk_checksum_retry_seq_ack_nack_and_minimal_scopes() {
                 matches!(st, adapter_core::TxStepSpec::SendAndExpect { send_hex, .. } if send_hex.starts_with("F0 7E 33 05"))
             })
     }));
+}
+
+fn build_varlen_wire_frame(
+    prefix: &[u8],
+    payload: &[u8],
+    alg: IntegrityAlgebra,
+    ck_len: usize,
+    codec: IntegrityCodec,
+) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(prefix.len() + payload.len() + ck_len + 1);
+    frame.extend_from_slice(prefix);
+    frame.extend_from_slice(payload);
+    let ck = eval_integrity(alg, &frame[1..]).unwrap();
+    let ck_bytes = encode_integrity_bytes(ck, ck_len, codec).unwrap();
+    frame.extend_from_slice(&ck_bytes);
+    frame.push(0xF7);
+    frame
+}
+
+#[test]
+fn blind_varlen_reverse_benchmark_32_trials_with_holdout() {
+    let mut rng = XorShift64::new(0xBADA_55EE_1234_5678u64);
+    let prefix = [0xF0u8, 0x00, 0x21, 0x45, 0x12];
+    let base_train_lens = [7usize, 11, 16, 22, 29, 35, 43, 51];
+    let host = NoopPluginHost;
+
+    // 8 randomized simple checksum cases (ModSum / BitXor over U7Be and Nibble).
+    let mut cases: Vec<(IntegrityAlgebra, usize, IntegrityCodec)> = vec![
+        (
+            IntegrityAlgebra::ModSum {
+                modulus: 128,
+                init: 19,
+                twos_complement: true,
+                out_mask: 0x7F,
+            },
+            1,
+            IntegrityCodec::U7Be,
+        ),
+        (
+            IntegrityAlgebra::ModSum {
+                modulus: 128,
+                init: 77,
+                twos_complement: false,
+                out_mask: 0x7F,
+            },
+            1,
+            IntegrityCodec::U7Be,
+        ),
+        (
+            IntegrityAlgebra::BitXor {
+                init: 0x3A,
+                out_mask: 0x7F,
+            },
+            1,
+            IntegrityCodec::U7Be,
+        ),
+        (
+            IntegrityAlgebra::ModSum {
+                modulus: 256,
+                init: 0,
+                twos_complement: true,
+                out_mask: 0xFF,
+            },
+            2,
+            IntegrityCodec::NibbleBe,
+        ),
+        (
+            IntegrityAlgebra::ModSum {
+                modulus: 256,
+                init: 43,
+                twos_complement: false,
+                out_mask: 0xFF,
+            },
+            2,
+            IntegrityCodec::NibbleLe,
+        ),
+        (
+            IntegrityAlgebra::BitXor {
+                init: 0x5C,
+                out_mask: 0xFF,
+            },
+            2,
+            IntegrityCodec::NibbleBe,
+        ),
+        (
+            IntegrityAlgebra::BitXor {
+                init: 0,
+                out_mask: 0xFF,
+            },
+            2,
+            IntegrityCodec::NibbleLe,
+        ),
+        (
+            IntegrityAlgebra::ModSum {
+                modulus: 256,
+                init: 185,
+                twos_complement: true,
+                out_mask: 0xFF,
+            },
+            2,
+            IntegrityCodec::NibbleBe,
+        ),
+    ];
+
+    // 24 randomized PolyCrc cases with guaranteed non-zero init and random xor_out.
+    let crc_cfgs: &[(u8, usize, IntegrityCodec)] = &[
+        (7, 1, IntegrityCodec::U7Be),
+        (8, 2, IntegrityCodec::U7Be),
+        (8, 2, IntegrityCodec::NibbleBe),
+        (14, 2, IntegrityCodec::U7Be),
+        (14, 2, IntegrityCodec::U7Le),
+        (16, 4, IntegrityCodec::NibbleBe),
+    ];
+    for &(width_bits, ck_len, codec) in crc_cfgs {
+        let mask = (1u32 << width_bits) - 1;
+        for in_bits in [7u8, 8u8] {
+            for reflect in [false, true] {
+                let poly = ((rng.next_u64() as u32) | 1u32 | (1u32 << (width_bits - 1))) & mask;
+                let init = ((rng.next_u64() as u32) & mask).max(1);
+                let xor_out = (rng.next_u64() as u32) & mask;
+                cases.push((
+                    IntegrityAlgebra::PolyCrc {
+                        width_bits,
+                        in_bits_per_byte: in_bits,
+                        poly,
+                        init,
+                        xor_out,
+                        reflect,
+                    },
+                    ck_len,
+                    codec,
+                ));
+            }
+        }
+    }
+    assert_eq!(cases.len(), 32);
+
+    let mut holdout_ok = 0usize;
+    for (trial, &(alg, ck_len, codec)) in cases.iter().enumerate() {
+        let mut train_frames = Vec::with_capacity(base_train_lens.len());
+        for &base_len in &base_train_lens {
+            let pay_len = base_len + (rng.gen_range(3) as usize);
+            let payload: Vec<u8> = (0..pay_len)
+                .map(|_| (rng.next_u64() & 0x7F) as u8)
+                .collect();
+            train_frames.push(build_varlen_wire_frame(
+                &prefix, &payload, alg, ck_len, codec,
+            ));
+        }
+        let solved = solve_integrity(&train_frames).unwrap_or_else(|err| {
+            panic!("varlen trial {trial} failed solve_integrity ({alg:?}): {err}")
+        });
+        assert_eq!(
+            solved.spec.target_span.start_from_tail,
+            Some(1 + ck_len),
+            "varlen trial {trial}: expected tail-anchored target_span"
+        );
+        let env = EnvelopeSpec {
+            prefix: StrBuf::from("F0 00 21 45 12"),
+            suffix: StrBuf::from("F7"),
+            request_frame: None,
+            payload_span: FrameSpan::new(prefix.len(), 1 + ck_len),
+            integrity: Some(solved.spec),
+            transforms: vec![StreamTransform::Identity],
+            chunking: None,
+        };
+        for h_idx in 0..20usize {
+            let hold_len = 5 + (rng.gen_range(156) as usize);
+            let payload: Vec<u8> = (0..hold_len)
+                .map(|_| (rng.next_u64() & 0x7F) as u8)
+                .collect();
+            let true_wire = build_varlen_wire_frame(&prefix, &payload, alg, ck_len, codec);
+            let pred_wire = assemble_envelope(&env, &payload, &host).unwrap_or_else(|err| {
+                panic!("varlen trial {trial} holdout {h_idx} assemble failed: {err}")
+            });
+            assert_eq!(
+                pred_wire, true_wire,
+                "varlen trial {trial} holdout {h_idx} (len={hold_len}) checksum mismatch"
+            );
+            let unpacked = verify_and_unpack(&env, &true_wire, &host).unwrap();
+            assert_eq!(unpacked, payload);
+            holdout_ok += 1;
+        }
+    }
+    assert_eq!(holdout_ok, 640);
+}
+
+#[test]
+fn varlen_integrity_solver_zero_false_positives_on_50_noise_clusters() {
+    let mut rng = XorShift64::new(0xDEAD_BEEF_9988_7766u64);
+    let prefix = [0xF0u8, 0x00, 0x21, 0x45, 0x19];
+    let mut false_pos = 0usize;
+
+    for cluster_idx in 0..50usize {
+        let frame_cnt = 6 + (rng.gen_range(11) as usize);
+        let mut cluster = Vec::with_capacity(frame_cnt);
+        let mode = cluster_idx % 3;
+        for seq in 0..frame_cnt {
+            let pay_len = 8 + (rng.gen_range(57) as usize);
+            let mut frame = Vec::with_capacity(prefix.len() + pay_len + 2);
+            frame.extend_from_slice(&prefix);
+            for _ in 0..pay_len {
+                frame.push((rng.next_u64() & 0x7F) as u8);
+            }
+            match mode {
+                0 => {
+                    // Pure random 7-bit trailer bytes.
+                    frame.push((rng.next_u64() & 0x7F) as u8);
+                }
+                1 => {
+                    // Trailing monotonic sequence counter (not a checksum).
+                    frame.push((seq as u8) & 0x7F);
+                }
+                _ => {
+                    // Constant trailer byte.
+                    frame.push(0x55);
+                }
+            }
+            frame.push(0xF7);
+            cluster.push(frame);
+        }
+        if solve_integrity(&cluster).is_ok() {
+            false_pos += 1;
+        }
+    }
+    assert_eq!(
+        false_pos, 0,
+        "expected 0 false positives across 50 noise clusters"
+    );
+}
+
+#[test]
+fn short_tail_firmware_stream_learns_and_replays_integrity() {
+    let prefix = [0xF0u8, 0x21, 0x33, 0x7F, 0x42];
+    let ack_frame = [0xF0u8, 0x21, 0x33, 0x7F, 0x43, 0x00, 0xF7];
+    let ck_alg = IntegrityAlgebra::ModSum {
+        modulus: 128,
+        init: 0,
+        twos_complement: true,
+        out_mask: 0x7F,
+    };
+
+    let mut frames = Vec::new();
+    let mut host_reqs = Vec::new();
+    let mut seq = 1u64;
+    let mut ts = 100u64;
+    // 5 full 8-byte chunks + 1 short 3-byte final tail chunk.
+    let payloads: Vec<Vec<u8>> = vec![
+        vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08],
+        vec![0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18],
+        vec![0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28],
+        vec![0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38],
+        vec![0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48],
+        vec![0x51, 0x52, 0x53],
+    ];
+    let mut raw_firmware = Vec::new();
+    for (idx, chunk) in payloads.iter().enumerate() {
+        raw_firmware.extend_from_slice(chunk);
+        let mut body = vec![idx as u8];
+        body.extend_from_slice(chunk);
+        let wire = build_varlen_wire_frame(&prefix, &body, ck_alg, 1, IntegrityCodec::U7Be);
+        host_reqs.push(wire.clone());
+        frames.push(DirectedFrame::new(seq, ts, UsbDir::HostToDev, wire));
+        seq += 1;
+        ts += 10;
+        frames.push(DirectedFrame::new(
+            seq,
+            ts,
+            UsbDir::DevToHost,
+            ack_frame.to_vec(),
+        ));
+        seq += 1;
+        ts += 10;
+    }
+
+    let ann = UserAnnotations {
+        fields: vec![
+            FieldAnnotation::simple(4, 5, FieldRole::Opcode, "Op"),
+            FieldAnnotation::simple(5, 6, FieldRole::SeqCtr, "Seq"),
+        ],
+    };
+    let findings = LearnerRegistry::with_defaults().run_all(&LearnerCtx {
+        frames: &frames,
+        annotations: &ann,
+    });
+    let chunk_finding = findings
+        .iter()
+        .find(|f| f.kind == "chunk_stream")
+        .expect("expected chunk_stream finding");
+    let (_, env) = chunk_finding.envelopes.iter().next().unwrap();
+    let ck = env.integrity.expect("expected solved integrity");
+    assert_eq!(ck.target_span.start_from_tail, Some(2));
+
+    let spec = synthesize_tx_spec(
+        None,
+        "short-tail-dev",
+        "Short Tail Dev",
+        "fw_short_tail",
+        "FW Short Tail",
+        &findings,
+    )
+    .unwrap();
+    let planned = plan_transaction(&spec, "fw_short_tail", &raw_firmware, &NoopPluginHost).unwrap();
+    assert_eq!(planned.len(), 6);
+    let diff = verify_dry_run(&planned, &host_reqs);
+    assert_eq!(diff.matched_cnt, 6);
+    assert_eq!(diff.first_mismatch_idx, None);
 }

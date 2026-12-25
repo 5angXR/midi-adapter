@@ -6,6 +6,7 @@ export type IntegrityCodec = "u7_be" | "u7_le" | "nibble_be" | "nibble_le";
 export interface FrameSpan {
   start_from_head: number;
   end_from_tail: number;
+  start_from_tail?: number | null;
 }
 
 export type IntegrityAlgebra =

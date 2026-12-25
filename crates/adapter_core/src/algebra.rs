@@ -19,10 +19,35 @@ pub enum Endian {
 }
 
 /// Frame-relative byte range defined by offsets from head and tail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// When `start_from_tail` is `Some(k)`, resolution starts at `frame_len - k`
+/// so variable-length frames anchor trailing fields (such as checksums) cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct FrameSpan {
     pub start_from_head: usize,
     pub end_from_tail: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_from_tail: Option<usize>,
+}
+
+impl FrameSpan {
+    /// Creates a span starting at `start_from_head` and ending `end_from_tail` bytes before EOF.
+    pub const fn new(start_from_head: usize, end_from_tail: usize) -> Self {
+        Self {
+            start_from_head,
+            end_from_tail,
+            start_from_tail: None,
+        }
+    }
+
+    /// Creates a tail-anchored span `[frame_len - start_from_tail .. frame_len - end_from_tail)`.
+    pub const fn from_tail(start_from_tail: usize, end_from_tail: usize) -> Self {
+        Self {
+            start_from_head: 0,
+            end_from_tail,
+            start_from_tail: Some(start_from_tail),
+        }
+    }
 }
 
 /// Domain over which an integrity check is computed.
@@ -79,13 +104,19 @@ pub struct IntegritySpec {
 
 /// Resolves a `FrameSpan` against a slice of `frame_len` bytes.
 pub fn resolve_span(frame_len: usize, span: FrameSpan) -> Result<Range<usize>, CoreError> {
+    let start = match span.start_from_tail {
+        Some(from_tail) => frame_len
+            .checked_sub(from_tail)
+            .ok_or(CoreError::SpanOutOfBounds)?,
+        None => span.start_from_head,
+    };
     let end = frame_len
         .checked_sub(span.end_from_tail)
         .ok_or(CoreError::SpanOutOfBounds)?;
-    if span.start_from_head > end {
+    if start > end {
         return Err(CoreError::SpanOutOfBounds);
     }
-    Ok(span.start_from_head..end)
+    Ok(start..end)
 }
 
 /// Evaluates an `IntegrityAlgebra` over `slice`.
