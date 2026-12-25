@@ -79,6 +79,10 @@ export class WebMidiTransport {
     this.activeOut = devOutId !== "" ? (this.access.outputs.get(devOutId) ?? null) : null;
   }
 
+  public hasActiveOut(): boolean {
+    return this.activeOut !== null;
+  }
+
   public send(bytes: Uint8Array): void {
     if (this.activeOut === null || arrLen(Array.from(bytes)) === 0) {
       return;

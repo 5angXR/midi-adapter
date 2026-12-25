@@ -10,6 +10,8 @@ import { TransactionWorkbench } from "./components/TransactionWorkbench";
 import { WasmClient } from "./engine/wasmClient";
 import { BleMidiTransport } from "./transport/bleMidi";
 import { BridgeWsClient } from "./transport/bridgeWs";
+import type { OutTargetMode, ResolvedOutTarget } from "./transport/outRouter";
+import { dispatchWireFrame, resolveOutTarget } from "./transport/outRouter";
 import type { WebMidiPorts } from "./transport/webMidi";
 import { WebMidiTransport } from "./transport/webMidi";
 import type {
@@ -43,6 +45,13 @@ import {
 const APP_VER = "0.3.4";
 const DEFAULT_MAX_CAPTURE_FRAMES = 500_000;
 const PRESERVE_HEAD_FRAMES = 64;
+
+function parseOutMode(raw: string): OutTargetMode {
+  if (raw === "webmidi" || raw === "ble" || raw === "bridge") {
+    return raw;
+  }
+  return "auto";
+}
 
 function trimCaptureKeepingHead(
   items: readonly CapturedLogEntry[],
@@ -115,6 +124,7 @@ export function App(): ReactElement {
   );
   const [bridgeToken, setBridgeToken] = useState<string>(() => readUrlParam("token"));
   const [connStatus, setConnStatus] = useState<string>("standalone");
+  const [outMode, setOutMode] = useState<OutTargetMode>("auto");
   const [webPorts, setWebPorts] = useState<WebMidiPorts | null>(null);
   const [selDevIn, setSelDevIn] = useState<string>("");
   const [selDevOut, setSelDevOut] = useState<string>("");
@@ -131,6 +141,7 @@ export function App(): ReactElement {
   const midiRef = useRef<WebMidiTransport>(new WebMidiTransport());
   const bleRef = useRef<BleMidiTransport>(new BleMidiTransport());
   const bridgeRef = useRef<BridgeWsClient>(new BridgeWsClient());
+  const outModeRef = useRef<OutTargetMode>("auto");
   const phaseRef = useRef<"idle" | "quiet" | "action">("idle");
   const seqRef = useRef<number>(0);
   const maxFramesRef = useRef<number>(DEFAULT_MAX_CAPTURE_FRAMES);
@@ -167,12 +178,31 @@ export function App(): ReactElement {
     writeRef(boundIdsRef, { devId: boundDevId, ctrlId: boundCtrlId });
   }, [boundDevId, boundCtrlId]);
 
+  useEffect((): void => {
+    writeRef(outModeRef, outMode);
+  }, [outMode]);
+
+  const getActiveOutTarget = useCallback((): ResolvedOutTarget => {
+    return resolveOutTarget(readRef(outModeRef), {
+      webmidiReady: readRef(midiRef).hasActiveOut(),
+      bleReady: readRef(bleRef).isConnected(),
+      bridgeReady: readRef(bridgeRef).isConnected(),
+    });
+  }, []);
+
   const sendWireFrame = useCallback((bytes: Uint8Array): void => {
-    readRef(midiRef).send(bytes);
-    readRef(bleRef).send(bytes);
-    if (readRef(bridgeRef).isConnected()) {
-      readRef(bridgeRef).replayWire("HostToDev", bytes);
-    }
+    dispatchWireFrame(
+      readRef(outModeRef),
+      {
+        webmidiReady: (): boolean => readRef(midiRef).hasActiveOut(),
+        bleReady: (): boolean => readRef(bleRef).isConnected(),
+        bridgeReady: (): boolean => readRef(bridgeRef).isConnected(),
+        sendWebMidi: (payload): void => readRef(midiRef).send(payload),
+        sendBle: (payload): void => readRef(bleRef).send(payload),
+        sendBridge: (payload): void => readRef(bridgeRef).replayWire("HostToDev", payload),
+      },
+      bytes,
+    );
   }, []);
 
   const handleTxResp = useCallback(
@@ -358,8 +388,12 @@ export function App(): ReactElement {
         setPendingCnt(resp.pending_cnt);
         for (const frame of resp.frames) {
           const rawBytes = new Uint8Array(frame.bytes);
-          readRef(midiRef).send(rawBytes);
-          readRef(bleRef).send(rawBytes);
+          const target = getActiveOutTarget();
+          if (target === "webmidi") {
+            readRef(midiRef).send(rawBytes);
+          } else if (target === "ble") {
+            readRef(bleRef).send(rawBytes);
+          }
         }
       }
       const toResp = wasm.txPollTimeout(nowMs);
@@ -367,7 +401,7 @@ export function App(): ReactElement {
         handleTxResp(toResp);
       }
     });
-  }, [wasm, handleTxResp]);
+  }, [wasm, handleTxResp, getActiveOutTarget]);
 
   const applyWebMidiBind = useCallback(
     (inId: string, outId: string, ctrlId: string): void => {
@@ -475,7 +509,7 @@ export function App(): ReactElement {
       setSnaps(resp.devs);
       setPendingCnt(resp.pending_cnt);
     }
-    if (connStatus === "connected") {
+    if (connStatus === "connected" && getActiveOutTarget() === "bridge") {
       readRef(bridgeRef).sendCmd({
         type: "set_param",
         dev_id: devId,
@@ -499,7 +533,7 @@ export function App(): ReactElement {
     if (resp.status === "state") {
       setRoutes(resp.routes);
     }
-    if (connStatus === "connected") {
+    if (connStatus === "connected" && getActiveOutTarget() === "bridge") {
       readRef(bridgeRef).sendCmd({ type: "add_route", ...rule });
     }
   };
@@ -512,7 +546,7 @@ export function App(): ReactElement {
     if (resp.status === "state") {
       setRoutes(resp.routes);
     }
-    if (connStatus === "connected") {
+    if (connStatus === "connected" && getActiveOutTarget() === "bridge") {
       readRef(bridgeRef).removeRoute(idx);
     }
   };
@@ -671,6 +705,18 @@ export function App(): ReactElement {
                 currVal={bridgeToken}
                 placeholder="从终端打印的 URL 自动填入"
                 onValChange={setBridgeToken}
+              />
+            </FieldBox>
+            <FieldBox label="输出通道策略 (防双发)">
+              <SelectInput
+                currVal={outMode}
+                opts={[
+                  { val: "auto", label: "自动单路 (WebMIDI > BLE > 桥接)" },
+                  { val: "webmidi", label: "仅 WebMIDI" },
+                  { val: "ble", label: "仅 BLE-MIDI" },
+                  { val: "bridge", label: "仅 本地桥接" },
+                ]}
+                onValChange={(val): void => setOutMode(parseOutMode(val))}
               />
             </FieldBox>
           </div>

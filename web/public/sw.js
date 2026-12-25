@@ -3,9 +3,17 @@ const PRECACHE_URLS = ["./", "./index.html", "./adapter_wasm.wasm", "./manifest.
 
 self.addEventListener("install", (evt) => {
   evt.waitUntil(
-    caches
-      .open(CACHE_NAME)
-      .then((cache) => cache.addAll(PRECACHE_URLS))
+    fetch("./precache-manifest.json", { cache: "no-cache" })
+      .then((resp) => (resp.ok ? resp.json() : null))
+      .then((data) => {
+        const extra =
+          data !== null && typeof data === "object" && Array.isArray(data.urls)
+            ? data.urls.filter((item) => typeof item === "string")
+            : [];
+        return Array.from(new Set([...PRECACHE_URLS, ...extra]));
+      })
+      .catch(() => PRECACHE_URLS)
+      .then((urls) => caches.open(CACHE_NAME).then((cache) => cache.addAll(urls)))
       .then(() => self.skipWaiting()),
   );
 });
