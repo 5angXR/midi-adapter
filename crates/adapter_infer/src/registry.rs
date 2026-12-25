@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use adapter_core::{
     BitLens, DevMeta, Endian, EnvelopeSpec, FrameSpan, IntegritySpec, MidiSpec, StreamTransform,
-    TransactionSpec, TxStepSpec, UsbDir, WireIntCodec, read_wire_int,
+    TransactionSpec, TxStepSpec, UsbDir, WireIntCodec, read_wire_int, resolve_span,
 };
 
 use crate::error::InferError;
@@ -759,10 +759,20 @@ impl ProtocolLearner for ChunkStreamLearner {
             let profiles = profile_cluster(&raw_frames);
 
             let (prefix_len, ck_end) = determine_chunk_bounds(&raw_frames, raw_ck, ctx.annotations);
-            let solved_ck = raw_ck.filter(|ck| {
-                let ck_start = ck.target_span.start_from_head;
-                ck_start >= frame_len.saturating_sub(ck_end)
-            });
+            let solved_ck = raw_ck
+                .filter(|ck| {
+                    resolve_span(frame_len, ck.target_span)
+                        .is_ok_and(|rng| rng.start >= frame_len.saturating_sub(ck_end))
+                })
+                .map(|mut ck| {
+                    if has_short_tail && let Ok(rng) = resolve_span(frame_len, ck.target_span) {
+                        ck.target_span = FrameSpan::from_tail(
+                            frame_len - rng.start,
+                            ck.target_span.end_from_tail,
+                        );
+                    }
+                    ck
+                });
             if frame_len <= prefix_len + ck_end {
                 continue;
             }
@@ -809,10 +819,7 @@ impl ProtocolLearner for ChunkStreamLearner {
                 prefix: format_hex(&raw_frames[0][..prefix_len]),
                 suffix: StrBuf::from("F7"),
                 request_frame: None,
-                payload_span: FrameSpan {
-                    start_from_head: prefix_len,
-                    end_from_tail: ck_end,
-                },
+                payload_span: FrameSpan::new(prefix_len, ck_end),
                 integrity: solved_ck,
                 transforms,
                 chunking: None,
@@ -1060,7 +1067,7 @@ fn determine_chunk_bounds(
         // Respect explicit human Payload boundary over speculative checksum matches.
         frame_len - pay_ann.end_col
     } else if let Some(ck) = solved_ck {
-        frame_len - ck.target_span.start_from_head
+        resolve_span(frame_len, ck.target_span).map_or(1, |rng| frame_len - rng.start)
     } else {
         1
     };

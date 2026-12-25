@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::string::String as StrBuf;
 
+use adapter_core::spec::{assemble_envelope, verify_and_unpack};
 use adapter_core::{
     AutoAckSpec, BitLens, BitOrder, CoreError, DevMeta, Endian, EnumOpt, EnvelopeSpec, FrameSpan,
     IntegrityAlgebra, IntegrityCodec, IntegrityDomain, IntegritySpec, LogicalFrame, MidiSpec,
@@ -556,20 +557,11 @@ fn transaction_plan_dry_run_step_continuous_and_timeout_breaker() {
             prefix: StrBuf::from("F0 21 25 7F 56 45 01 2C 12"),
             suffix: StrBuf::from("F7"),
             request_frame: None,
-            payload_span: FrameSpan {
-                start_from_head: 9,
-                end_from_tail: 2,
-            },
+            payload_span: FrameSpan::new(9, 2),
             integrity: Some(IntegritySpec {
                 domain: IntegrityDomain::Wire,
-                input_span: FrameSpan {
-                    start_from_head: 1,
-                    end_from_tail: 2,
-                },
-                target_span: FrameSpan {
-                    start_from_head: 17,
-                    end_from_tail: 1,
-                },
+                input_span: FrameSpan::new(1, 2),
+                target_span: FrameSpan::new(17, 1),
                 codec: IntegrityCodec::U7Be,
                 alg: IntegrityAlgebra::ModSum {
                     modulus: 128,
@@ -709,4 +701,64 @@ fn transaction_plan_dry_run_step_continuous_and_timeout_breaker() {
         to_runner.poll_timeout(1100),
         TxEvt::Aborted { idx: 0, .. }
     ));
+}
+
+#[test]
+fn tail_anchored_frame_span_roundtrips_varlen_envelopes() {
+    let env = EnvelopeSpec {
+        prefix: StrBuf::from("F0 00 21 45 12"),
+        suffix: StrBuf::from("F7"),
+        request_frame: None,
+        payload_span: FrameSpan::new(5, 2),
+        integrity: Some(IntegritySpec {
+            domain: IntegrityDomain::Wire,
+            input_span: FrameSpan::new(1, 2),
+            target_span: FrameSpan::from_tail(2, 1),
+            codec: IntegrityCodec::U7Be,
+            alg: IntegrityAlgebra::ModSum {
+                modulus: 128,
+                init: 7,
+                twos_complement: true,
+                out_mask: 0x7F,
+            },
+        }),
+        transforms: vec![StreamTransform::Identity],
+        chunking: None,
+    };
+    let host = NoopPluginHost;
+    for payload in [vec![0x01u8, 0x02, 0x03, 0x04], vec![0x10u8; 19]] {
+        let wire = assemble_envelope(&env, &payload, &host).unwrap();
+        let unpacked = verify_and_unpack(&env, &wire, &host).unwrap();
+        assert_eq!(unpacked, payload);
+    }
+
+    // Backward compatibility: FrameSpan::new omits `start_from_tail` when serialized.
+    let head_spec = MidiSpec {
+        schema_version: 1,
+        dev: DevMeta {
+            id: StrBuf::from("compat"),
+            name: StrBuf::from("Compat"),
+            identity_reply_mask: None,
+            min_frame_interval_ms: 8,
+        },
+        session: None,
+        envelopes: {
+            let mut m = BTreeMap::new();
+            m.insert(
+                StrBuf::from("write"),
+                EnvelopeSpec {
+                    payload_span: FrameSpan::new(5, 2),
+                    integrity: None,
+                    ..env
+                },
+            );
+            m
+        },
+        parameters: Vec::new(),
+        transactions: Vec::new(),
+    };
+    let toml_out = head_spec.to_toml().unwrap();
+    assert!(!toml_out.contains("start_from_tail"));
+    let reparsed = MidiSpec::from_toml(&toml_out).unwrap();
+    assert_eq!(reparsed, head_spec);
 }
